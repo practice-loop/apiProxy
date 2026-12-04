@@ -116,12 +116,14 @@ function cleanUpstreamError(text, status) {
 }
 function apiKeyIdentity(req) {
   const token = bearerToken(req.headers.authorization) || (typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '');
-  if (config.proxyKey && safeEqual(token, config.proxyKey)) return { prefix: 'env', allowedModels: null };
+  const routedModels = store.listRoutedModels();
+  if (config.proxyKey && safeEqual(token, config.proxyKey)) return { prefix: 'env', allowedModels: [...routedModels, ...config.legacyModels], legacyModels: config.legacyModels };
   const match = token.match(/^gw_([a-f0-9]{12})\.([A-Za-z0-9_-]{43})$/); if (!match) return null;
   const row = store.getApiKeyByPrefix(match[1]);
   if (!row || !row.enabled || !constantHashMatches(token, row.secret_hash)) return null;
   store.touchApiKey(row.id);
-  return { prefix: row.prefix, allowedModels: row.allowed_models ? JSON.parse(row.allowed_models) : null };
+  const allowedModels = row.allowed_models ? JSON.parse(row.allowed_models).filter((model) => routedModels.includes(model)) : [];
+  return { prefix: row.prefix, allowedModels, legacyModels: [] };
 }
 function recordRequest(data) { try { store.recordRequest(data); } catch (error) { console.error(`request log write failed (${data.requestId}): ${error.message}`); } }
 function requireObject(body) { if (!body || typeof body !== 'object' || Array.isArray(body)) throw apiError(400, 'Request body must be a JSON object', 'invalid_body'); return body; }
@@ -133,7 +135,10 @@ function parseAllowedModels(value) {
   if (value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0)) return null;
   const models = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null;
   if (!models || models.length > 100) throw apiError(400, 'models must be an array or comma-separated string', 'invalid_models');
-  return [...new Set(models.map((model) => validateModel(model, 'model')))];
+  const unique = [...new Set(models.map((model) => validateModel(model, 'model')))];
+  const unrouted = unique.filter((model) => !store.hasRoutedModel(model));
+  if (unrouted.length) throw apiError(400, `Models without an enabled route: ${unrouted.join(', ')}`, 'model_not_routed');
+  return unique;
 }
 function requireAdmin(req) {
   if (!config.adminKey) throw apiError(503, 'ADMIN_API_KEY is not configured', 'admin_unconfigured');
@@ -145,7 +150,7 @@ function adminError(res, error) {
 }
 function modelResult(id) { return { id, object: 'model', created: 0, owned_by: 'gateway' }; }
 function getModelIds(identity) {
-  return store.listPublicModels(identity?.allowedModels ?? null);
+  return (identity?.allowedModels ?? []).filter((id) => !identity?.legacyModels?.includes(id)).sort();
 }
 async function listModels(req, res, requestId, identity, modelId = null) {
   const ids = getModelIds(identity);
@@ -288,7 +293,7 @@ async function handleChat(req, res, requestId, identity) {
   const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return json(res, error.status ?? 400, errorBody(error.message, 'invalid_request_error', error.code)); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return json(res, 400, errorBody('Request body must contain model and be a JSON object', 'invalid_request_error')); }
-  if (identity.allowedModels && !identity.allowedModels.includes(input.model)) { log(403); return json(res, 403, errorBody(`API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied')); }
+  if (!identity.allowedModels.includes(input.model) && !(identity.legacyModels ?? []).includes(input.model)) { log(403); return json(res, 403, errorBody(`API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied')); }
   selected = pickRoute(input.model);
   if (!selected) { log(404); return json(res, 404, errorBody(`Model '${input.model}' is not configured`, 'invalid_request_error', 'model_not_found')); }
   const protocol = selected.protocol ?? 'responses'; let payload;
@@ -339,7 +344,7 @@ async function handleCountTokens(req, res, requestId, identity) {
   let body;
   try { body = await readBody(req); } catch (error) { return json(res, error.status ?? 400, anthropicFailBody(error.message)); }
   if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string') return json(res, 400, anthropicFailBody('model is required'));
-  if (identity.allowedModels && !identity.allowedModels.includes(body.model)) return json(res, 403, anthropicFailBody(`API key does not have access to model '${body.model}'`, 'permission_error'));
+  if (!identity.allowedModels.includes(body.model) && !(identity.legacyModels ?? []).includes(body.model)) return json(res, 403, anthropicFailBody(`API key does not have access to model '${body.model}'`, 'permission_error'));
   const text = JSON.stringify(body.messages ?? '') + JSON.stringify(body.system ?? '') + JSON.stringify(body.tools ?? '');
   return json(res, 200, { input_tokens: Math.max(1, Math.ceil(text.length / 3.6)) });
 }
@@ -368,7 +373,7 @@ async function handleInbound(req, res, requestId, identity, format) {
   const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return failJson(res, format, error.status ?? 400, error.message, 'invalid_request_error', error.code); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return failJson(res, format, 400, 'Request body must contain model and be a JSON object'); }
-  if (identity.allowedModels && !identity.allowedModels.includes(input.model)) { log(403); return failJson(res, format, 403, `API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied'); }
+  if (!identity.allowedModels.includes(input.model) && !(identity.legacyModels ?? []).includes(input.model)) { log(403); return failJson(res, format, 403, `API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied'); }
   selected = pickRoute(input.model);
   if (!selected) { log(404); return failJson(res, format, 404, `Model '${input.model}' is not configured`, 'invalid_request_error', 'model_not_found'); }
   const protocol = selected.protocol ?? 'responses';
@@ -604,7 +609,7 @@ async function handleAdminApi(req, res, url) {
     if (upImport && req.method === 'POST') {
       const upstream = store.getUpstream(upImport[1]); if (!upstream) throw apiError(404, 'Upstream not found', 'upstream_not_found');
       const body = await readBody(req, 65536).catch(() => ({}));
-      const requested = Array.isArray(body?.models) && body.models.length ? body.models.map((model) => validateModel(model, 'model')) : [];
+       const requested = Array.isArray(body?.models) && body.models.length ? body.models.map((model) => validateModel(model, 'model')) : [];
       let modelIds = requested;
       if (!modelIds.length) {
         const stored = store.listDiscoveredModels().filter((row) => row.upstream_id === upstream.id).map((row) => row.model_id);
@@ -625,8 +630,33 @@ async function handleAdminApi(req, res, url) {
     if (path === '/keys' && req.method === 'GET') return json(res, 200, { data: store.listApiKeys() });
     if (path === '/keys' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
+      if (!allowedModels?.length) throw apiError(400, 'At least one enabled routed model must be selected', 'models_required');
       const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
       const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), allowedModels }); return json(res, 201, { ...item, token });
+    }
+    if (path === '/keys/bulk' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 65536));
+      if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 100) throw apiError(400, 'keys must contain 1–100 entries', 'invalid_keys');
+      const routed = store.listRoutedModels();
+      if (!routed.length) throw apiError(400, 'No enabled routed models are available for client keys', 'models_required');
+      const created = body.keys.map((entry) => {
+        const item = requireObject(entry);
+        const name = validateName(item.name, 'name');
+        const allowedModels = parseAllowedModels(item.models);
+        if (!allowedModels?.length) throw apiError(400, 'Each bulk key must include at least one routed model', 'models_required');
+        const prefix = randomBytes(6).toString('hex');
+        const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
+        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), allowedModels, token };
+      });
+      if (created.some((item) => item.allowedModels.some((model) => !routed.includes(model)))) throw apiError(400, 'Every key model must have an enabled route', 'model_not_routed');
+      store.createApiKeys(created);
+      const rows = new Map(store.listApiKeys().map((row) => [row.prefix, row]));
+      return json(res, 201, { data: created.map(({ prefix, token }) => ({ ...rows.get(prefix), token })) });
+    }
+    if (path === '/keys/bulk/revoke' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 65536));
+      if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string')) throw apiError(400, 'ids must contain 1–500 key IDs', 'invalid_ids');
+      return json(res, 200, { revoked: store.disableApiKeys([...new Set(body.ids)]) });
     }
     const apiKey = path.match(/^\/keys\/([\w-]+)$/);
     if (apiKey && req.method === 'DELETE') { if (!store.disableApiKey(apiKey[1])) throw apiError(404, 'Active API key not found', 'api_key_not_found'); return json(res, 200, { revoked: true }); }

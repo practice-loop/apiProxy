@@ -222,16 +222,13 @@ export const store = {
   deleteRoute(id) {
     return db.prepare('DELETE FROM model_routes WHERE id=?').run(id).changes > 0;
   },
-  listPublicModels(allowedModels = null) {
-    const ids = db.prepare(`SELECT id FROM (
-      SELECT r.public_model AS id FROM model_routes r
-      JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1
-      UNION
-      SELECT d.model_id AS id FROM discovered_models d
-      JOIN upstreams u ON u.id=d.upstream_id WHERE u.enabled=1 AND u.auto_route=1
-        AND NOT EXISTS (SELECT 1 FROM model_routes r WHERE r.public_model=d.model_id)
-    ) ORDER BY id`).all().map((row) => row.id);
-    return allowedModels ? ids.filter((id) => allowedModels.includes(id)) : ids;
+  listRoutedModels() {
+    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r
+      JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1 ORDER BY id`).all().map((row) => row.id);
+  },
+  hasRoutedModel(modelId) {
+    return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+      WHERE r.public_model=? AND r.enabled=1 AND u.enabled=1 LIMIT 1`).get(modelId));
   },
   listAutoRouteUpstreams(skipUpstreamId = null) {
     const rows = db.prepare(`SELECT id, name, base_url, protocol, api_key_enc, enabled, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config FROM upstreams
@@ -251,6 +248,19 @@ export const store = {
       VALUES (?, ?, ?, ?, ?, 1, ?)`).run(id, prefix, name, secretHash, allowedModels ? JSON.stringify(allowedModels) : null, Date.now());
     return this.listApiKeys().find((row) => row.prefix === prefix);
   },
+  createApiKeys(items) {
+    const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, allowed_models, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?)`);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = Date.now();
+      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.allowedModels ? JSON.stringify(item.allowedModels) : null, now);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  },
   getApiKeyByPrefix(prefix) {
     return db.prepare('SELECT * FROM api_keys WHERE prefix=?').get(prefix) ?? null;
   },
@@ -264,6 +274,11 @@ export const store = {
   },
   disableApiKey(id) {
     return db.prepare('UPDATE api_keys SET enabled=0 WHERE id=? AND enabled=1').run(id).changes > 0;
+  },
+  disableApiKeys(ids) {
+    if (!ids.length) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    return db.prepare(`UPDATE api_keys SET enabled=0 WHERE enabled=1 AND id IN (${placeholders})`).run(...ids).changes;
   },
   touchApiKey(id) {
     // Buffered: one UPDATE per key per flush window instead of one write per request.

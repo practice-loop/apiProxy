@@ -96,7 +96,7 @@ function renderUpstreams() {
   const action = '<button class="button button-primary" data-action="add-upstream"><span>＋</span> 添加上游</button>';
   const rows = state.upstreams.map((item) => {
     const routed = state.routes.filter((route) => route.upstream_id === item.id).length;
-    return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)}${item.request_passthrough?.length ? ` · 透传: ${esc(item.request_passthrough.join(','))}` : ''}${item.privacy_config ? ` · 脱敏:${esc(item.privacy_config.action ?? 'mask')}` : ''}</small></div></td><td>${badge(item.enabled)}</td><td>${item.auto_route ? '<span class="badge badge-on">自动路由</span>' : '<span class="badge badge-off">仅显式路由</span>'}</td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="import-models" data-id="${esc(item.id)}">导入全部</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
+    return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)}${item.request_passthrough?.length ? ` · 透传: ${esc(item.request_passthrough.join(','))}` : ''}${item.privacy_config ? ` · 脱敏:${esc(item.privacy_config.action ?? 'mask')}` : ''}</small></div></td><td>${badge(item.enabled)}</td><td>${item.auto_route ? '<span class="badge badge-on">自动路由</span>' : '<span class="badge badge-off">仅显式路由</span>'}</td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="select-import-models" data-id="${esc(item.id)}">选择导入</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
   }).join('');
   return `${heading('上游渠道', '维护上游地址、凭据与渠道开关；模型列表从上游自动拉取，可一键导入为路由。', action)}
     <div class="table-card"><div class="table-toolbar"><div><h2>渠道列表 <span class="muted">(${state.upstreams.length})</span></h2><p>凭据使用 AES-256-GCM 加密后保存在本地 SQLite 数据库中。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或地址" aria-label="搜索上游"></label></div>
@@ -113,11 +113,11 @@ function renderRoutes() {
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">路由示例</div><div class="panel-subtitle"><span class="code-inline">public-model → channel/model-id</span>。多个渠道可共用一个公开别名，例如 <span class="code-inline">fast-model → Provider A/model-x</span> 与 <span class="code-inline">fast-model → Provider B/model-y</span>，然后按权重分发。</div></div>`;
 }
 function renderKeys() {
-  const action = '<button class="button button-primary" data-action="add-key"><span>＋</span> 创建访问密钥</button>';
-  const rows = state.keys.map((key) => `<tr><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">全部模型</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
+  const action = '<button class="button button-secondary" data-action="bulk-revoke-keys">批量吊销</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
+  const rows = state.keys.map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">无模型权限</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
   return `${heading('访问密钥', '创建独立客户端密钥，可限制可调用的公开模型。', action)}
-    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>新密钥只在创建时显示；数据库仅保存 SHA-256 摘要。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
-      ${rows ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
+    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>密钥仅能调用已启用路由模型；新密钥只在创建时展示。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
+      ${rows ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">客户端 Base URL</div><div class="panel-subtitle"><span class="code-inline">http://你的网关地址/v1</span> · 端点：<span class="code-inline">/chat/completions</span> 和 <span class="code-inline">/models</span></div></div>`;
 }
 function renderPage() {
@@ -187,12 +187,12 @@ function upstreamForm(item = null) {
       if (manual.length) {
         const imported = await api(`/upstreams/${encodeURIComponent(saved.id)}/import`, { method: 'POST', body: JSON.stringify({ models: manual }) });
         await refreshData();
-        toast(`${label}，已按清单创建 ${imported.created} 条路由`);
+        toast(`${editing ? '上游渠道已更新' : '上游渠道已添加'}，已按清单创建 ${imported.created} 条路由`);
         return;
       }
-      toast(`${label}，后台正在拉取模型；刷新列表后可查看结果`);
+      toast(`${editing ? '上游渠道已更新' : '上游渠道已添加'}，后台正在拉取模型；刷新列表后可查看结果`);
     } catch (error) {
-      toast(`${label}，但刷新失败：${error.message}`, 'error');
+      toast(`上游已保存，但刷新失败：${error.message}`, 'error');
     }
   });
 }
@@ -228,14 +228,48 @@ function routeForm(route = null) {
   loadModels();
 }
 function keyForm() {
+  const routedModels = [...new Set(state.routes.filter((route) => route.effective_enabled).map((route) => route.public_model))].sort();
+  const modelOptions = routedModels.map((model) => `<label class="check-row"><input type="checkbox" name="models" value="${esc(model)}" checked> ${esc(model)}</label>`).join('');
   openModal('创建访问密钥', 'CLIENT ACCESS', `<form class="form-grid">
-    <label class="field"><span class="field-label">密钥名称</span><input name="name" required maxlength="120" placeholder="例如：production-app" autofocus></label>
-    <label class="field"><span class="field-label">允许的模型（可选）</span><input name="models" placeholder="fast-model, smart-model"><span class="field-hint">留空可访问所有已配置模型。以英文逗号分隔，创建后不可查看完整密钥。</span></label>
-    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit">生成密钥</button></div>
+    <label class="field"><span class="field-label">密钥名称（每行一个）</span><textarea name="names" required placeholder="production-app\nstaging-app" autofocus></textarea><span class="field-hint">可一次创建多把密钥，最多 100 把。完整密钥只展示一次。</span></label>
+    <fieldset class="field"><legend class="field-label">可调用模型</legend>${modelOptions || '<span class="muted">当前没有已启用的显式模型路由；自动发现模型不会授权给客户端密钥。</span>'}</fieldset>
+    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit">批量生成</button></div>
   </form>`, async (formData) => {
-    const body = { name: formData.get('name'), models: formData.get('models') };
-    const created = await api('/keys', { method: 'POST', body: JSON.stringify(body) });
-    closeModal(); await refreshData(); showCreatedKey(created.token); toast('访问密钥已创建');
+    const names = String(formData.get('names') ?? '').split(/[\n\r,]/).map((name) => name.trim()).filter(Boolean);
+    if (!names.length || names.length > 100) throw new Error('密钥名称数量需为 1–100');
+    const models = [...new Set(formData.getAll('models').flatMap((value) => String(value).split(',').map((model) => model.trim()).filter(Boolean)))];
+    const created = await api('/keys/bulk', { method: 'POST', body: JSON.stringify({ keys: names.map((name) => ({ name, models })) }) });
+    closeModal(); await refreshData(); showCreatedKeys(created.data); toast(`已创建 ${created.data.length} 把访问密钥`);
+  });
+}
+async function importSelectedModels(upstream) {
+  const result = await api(`/upstreams/${encodeURIComponent(upstream.id)}/models`);
+  const rows = result.data ?? [];
+  const imported = new Set(state.routes.filter((route) => route.upstream_id === upstream.id).map((route) => route.upstream_model));
+  const options = rows.map((row) => {
+    const exists = imported.has(row.model_id);
+    return `<label class="check-row"><input type="checkbox" name="models" value="${esc(row.model_id)}" ${exists ? 'disabled' : 'checked'}> <span>${esc(row.display_name ?? row.model_id)}</span>${exists ? '<span class="muted">已导入</span>' : ''}</label>`;
+  }).join('');
+  openModal(`选择导入模型 · ${upstream.name}`, 'SELECT MODELS', `<form class="form-grid">
+    <label class="field"><span class="field-label">公开模型名前缀（可选）</span><input name="prefix" maxlength="40" placeholder="例如：team-"></label>
+    <label class="field"><span class="field-label">路由权重</span><input name="weight" type="number" min="1" max="1000" value="1" required></label>
+    <div class="model-select-list">${options || '<span class="muted">没有已发现模型，请先拉取模型列表。</span>'}</div>
+    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit" ${rows.every((row) => imported.has(row.model_id)) ? 'disabled' : ''}>导入所选模型</button></div>
+  </form>`, async (formData) => {
+    const models = [...new Set(formData.getAll('models').flatMap((value) => String(value).split(',').map((model) => model.trim()).filter(Boolean)))];
+    if (!models.length) throw new Error('至少选择一个尚未导入的模型');
+    const weight = Number(formData.get('weight'));
+    const prefix = String(formData.get('prefix') ?? '').trim();
+    const added = await api(`/upstreams/${encodeURIComponent(upstream.id)}/import`, { method: 'POST', body: JSON.stringify({ models, weight, prefix }) });
+    closeModal(); await refreshData(); toast(`已导入 ${added.created} 个模型，跳过 ${added.skipped} 个`);
+  });
+}
+function showCreatedKeys(keys) {
+  const text = keys.map((key) => `${key.name}\t${key.token}`).join('\n');
+  openModal('密钥已生成', 'COPY NOW', `<div class="secret-box"><strong>请立即复制并妥善保存</strong><textarea class="secret-value" id="created-token" readonly rows="${Math.min(keys.length, 12)}">${esc(text)}</textarea><div class="secret-note">共 ${keys.length} 把。完整值只显示本次；关闭窗口后数据库只保留摘要。</div></div><div class="form-actions" style="margin-top:15px"><button type="button" class="button button-secondary" data-close>关闭</button><button type="button" class="button button-primary" id="copy-token">复制全部</button></div>`, null);
+  document.querySelector('#copy-token')?.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(text); toast('已复制全部密钥'); }
+    catch { toast('剪贴板权限不可用，请手动选择并复制', 'error'); }
   });
 }
 function showCreatedKey(token) {
@@ -289,6 +323,7 @@ document.querySelector('#content').addEventListener('click', async (event) => {
       const result = await api(`/upstreams/${encodeURIComponent(id)}/import`, { method: 'POST', body: '{}' });
       await refreshData(); toast(`已创建 ${result.created} 条路由，跳过 ${result.skipped} 条`);
     }
+    if (action === 'select-import-models' && upstream) await importSelectedModels(upstream);
     if (action === 'edit-upstream' && upstream) upstreamForm(upstream);
     if (action === 'delete-upstream' && upstream) await removeItem(`/upstreams/${encodeURIComponent(id)}`, `删除“${upstream.name}”并一并删除它的模型路由`, '上游渠道已删除');
     if (action === 'add-route') routeForm();
@@ -296,6 +331,13 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     if (action === 'delete-route' && route) await removeItem(`/routes/${encodeURIComponent(id)}`, `删除模型路由“${route.public_model}”`, '模型路由已删除');
     if (action === 'add-key') keyForm();
     if (action === 'revoke-key' && key) await removeItem(`/keys/${encodeURIComponent(id)}`, `吊销密钥“${key.name}”`, '访问密钥已吊销');
+    if (action === 'bulk-revoke-keys') {
+      const ids = [...document.querySelectorAll('[data-key-select]:checked')].map((input) => input.value);
+      if (!ids.length) { toast('先勾选要吊销的密钥', 'error'); return; }
+      if (!window.confirm(`确定批量吊销 ${ids.length} 把密钥？`)) return;
+      const result = await api('/keys/bulk/revoke', { method: 'POST', body: JSON.stringify({ ids }) });
+      await refreshData(); toast(`已吊销 ${result.revoked} 把密钥`);
+    }
   } catch (error) { toast(error.message, 'error'); }
 });
 document.querySelector('#content').addEventListener('input', (event) => {

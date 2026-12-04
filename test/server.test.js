@@ -141,7 +141,7 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   assert.equal((await fetch(`${gatewayUrl}/admin/api/overview`)).status, 401);
   const rejected = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
   assert.equal(rejected.status, 401);
-  // Model listing is route-only: with no routes yet, nothing is exposed even for the env key.
+  // Client-visible models require enabled routes; environment upstream model names are not exposed.
   const legacyModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } });
   assert.deepEqual((await legacyModels.json()).data.map((model) => model.id), []);
 
@@ -218,6 +218,25 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   assert.notEqual(storedHash, clientKey.token);
   assert.match(storedHash, /^[a-f0-9]{64}$/);
   keyDisk.close();
+  const bulkKeysResponse = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
+    method: 'POST', body: JSON.stringify({ keys: [
+      { name: 'bulk-one', models: ['shared-model'] },
+      { name: 'bulk-two', models: ['openai-model', 'anthropic-model'] }
+    ] })
+  });
+  assert.equal(bulkKeysResponse.status, 201);
+  const bulkKeys = await bulkKeysResponse.json();
+  assert.equal(bulkKeys.data.length, 2);
+  assert.ok(bulkKeys.data.every((key) => key.token.startsWith('gw_')));
+  const invalidBulkKey = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
+    method: 'POST', body: JSON.stringify({ keys: [{ name: 'invalid', models: ['claude-haiku'] }] })
+  });
+  assert.equal(invalidBulkKey.status, 400);
+  const bulkRevoke = await adminFetch(gatewayUrl, adminKey, '/keys/bulk/revoke', {
+    method: 'POST', body: JSON.stringify({ ids: bulkKeys.data.map((key) => key.id) })
+  });
+  assert.equal(bulkRevoke.status, 200);
+  assert.equal((await bulkRevoke.json()).revoked, 2);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'shared-model']);
 
@@ -226,6 +245,13 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
     body: JSON.stringify({ model: 'alpha', messages: [{ role: 'user', content: 'denied' }] })
   });
   assert.equal(deniedModel.status, 403);
+  const undiscoveredDenied = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'unrouted is denied' }] })
+  });
+  assert.equal(undiscoveredDenied.status, 403);
+  const undiscoveredListed = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
+  assert.equal((await undiscoveredListed.json()).data.some((model) => model.id === 'claude-haiku'), false);
 
   const firstLegacy = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
@@ -339,9 +365,9 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
   const hiddenModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
-  assert.equal(hiddenModel.status, 200);
+  assert.equal(hiddenModel.status, 404);
 
   const autoRouted = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
@@ -358,8 +384,7 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'brand-new-model', messages: [{ role: 'user', content: 'passthrough' }] })
   });
-  assert.equal(unroutedPassthrough.status, 200);
-  assert.equal(seen.at(-1).body.model, 'brand-new-model');
+  assert.equal(unroutedPassthrough.status, 403);
 
   const startIndex = seen.length;
   for (let i = 0; i < 6; i++) {
