@@ -1,0 +1,257 @@
+import http from 'node:http';
+import https from 'node:https';
+import http2 from 'node:http2';
+import { once } from 'node:events';
+
+class H2Unavailable extends Error {
+  constructor() { super('ALPN negotiated http/1.1'); this.name = 'H2Unavailable'; }
+}
+
+const MAX_STREAMS_PER_SESSION = 96;
+const MAX_H2_SESSIONS_PER_ORIGIN = 4;
+const H2_POOL_DISABLED = process.env.H2_POOL === '0';
+const H2_IDLE_MS = 60_000;
+const H1_KEEPALIVE_MS = 15_000;
+
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, keepAliveMsecs: H1_KEEPALIVE_MS, timeout: 120_000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, keepAliveMsecs: H1_KEEPALIVE_MS, timeout: 120_000 });
+
+function headerLookup(headers, name) {
+  const value = headers[name.toLowerCase()];
+  if (Array.isArray(value)) return value.join(', ');
+  return value === undefined ? null : String(value);
+}
+
+function responseObject(status, headers, stream, cleanup) {
+  const self = {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => headerLookup(headers, name) },
+    body: null,
+    async text() {
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      cleanup();
+      return Buffer.concat(chunks).toString('utf8');
+    },
+    async json() { return JSON.parse(await self.text()); }
+  };
+  self.body = {
+    [Symbol.asyncIterator]() { return stream[Symbol.asyncIterator](); }
+  };
+  return self;
+}
+
+function abortOnce(signal, handler) {
+  if (!signal) return () => {};
+  if (signal.aborted) { handler(); return () => {}; }
+  signal.addEventListener('abort', handler, { once: true });
+  return () => signal.removeEventListener('abort', handler);
+}
+
+async function http1Request(url, { method, headers, body, signal, tls }) {
+  const options = { method, headers, agent: url.protocol === 'http:' ? httpAgent : httpsAgent, ...(tls ?? {}) };
+  // Pinned to HTTP/1.1: this path must never negotiate h2 on a socket that only speaks 1.1.
+  if (url.protocol === 'https:') options.ALPNProtocols = ['http/1.1'];
+  const client = url.protocol === 'http:' ? http : https;
+  return new Promise((resolve, reject) => {
+    const req = client.request(url, options, (res) => {
+      const cleanup = () => {};
+      resolve(responseObject(res.statusCode ?? 502, res.headers, res, cleanup));
+    });
+    const detach = abortOnce(signal, () => {
+      req.destroy(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }));
+    });
+    req.on('error', (error) => { detach(); reject(error); });
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+/* ---------- HTTP/2 session pool ---------- */
+
+const h2Pools = new Map();
+
+function poolKey(url, { tls, h2 }) {
+  return `${url.origin}|${tls ? JSON.stringify(tls) : ''}|${h2 ? JSON.stringify(h2) : ''}`;
+}
+
+function dropsession(pool, entry) {
+  entry.closed = true;
+  if (!pool) return;
+  const index = pool.indexOf(entry);
+  if (index !== -1) pool.splice(index, 1);
+}
+
+async function createSession(url, { tls, h2 }, pool) {
+  const connectOptions = { ...(tls ?? {}) };
+  if (h2) connectOptions.settings = h2;
+  if (!connectOptions.ALPNProtocols) connectOptions.ALPNProtocols = ['h2', 'http/1.1'];
+  const client = http2.connect(url.origin, connectOptions);
+  const entry = { client, active: 0, lastUsed: Date.now(), closed: false, dedicated: !pool, pending: new Set() };
+  client.on('error', () => {});
+  client.setMaxListeners(0);
+  client.on('close', () => {
+    entry.closed = true;
+    if (pool) { const index = pool.indexOf(entry); if (index !== -1) pool.splice(index, 1); }
+    for (const fail of [...entry.pending]) fail(new Error('Upstream HTTP/2 session closed'), false);
+  });
+  client.on('error', (error) => {
+    for (const fail of [...entry.pending]) fail(error, false);
+  });
+  client.on('goaway', () => {
+    if (entry.active === 0) {
+      entry.closed = true;
+      if (pool) { const index = pool.indexOf(entry); if (index !== -1) pool.splice(index, 1); }
+      try { client.close(); } catch { /* already closed */ }
+      return;
+    }
+    const gone = new Error('Upstream closed the HTTP/2 connection (GOAWAY)');
+    for (const fail of [...entry.pending]) fail(gone, false);
+  });
+  try {
+    await once(client, 'connect');
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+  if (client.alpnProtocol && client.alpnProtocol !== 'h2') {
+    client.close();
+    throw new H2Unavailable();
+  }
+  if (pool) pool.push(entry);
+  return entry;
+}
+
+async function acquireSession(url, options, pool) {
+  if (H2_POOL_DISABLED) return createSession(url, options, null);
+  let best = null;
+  for (const entry of pool) {
+    if (entry.closed) continue;
+    if (entry.active >= MAX_STREAMS_PER_SESSION) continue;
+    if (!best || entry.active < best.active) best = entry;
+  }
+  if (best) return best;
+  if (pool.length >= MAX_H2_SESSIONS_PER_ORIGIN) return null;
+  return createSession(url, options, pool);
+}
+
+const idleSweeper = setInterval(() => {
+  const now = Date.now();
+  for (const pool of h2Pools.values()) {
+    for (const entry of [...pool]) {
+      if (entry.active === 0 && now - entry.lastUsed > H2_IDLE_MS) {
+        entry.closed = true;
+        const index = pool.indexOf(entry);
+        if (index !== -1) pool.splice(index, 1);
+        try { entry.client.close(); } catch { /* already closed */ }
+      }
+    }
+  }
+}, 30_000);
+if (typeof idleSweeper.unref === 'function') idleSweeper.unref();
+
+async function http2Request(url, options) {
+  const { method, headers, body, signal } = options;
+  const key = poolKey(url, options);
+  let pool = h2Pools.get(key);
+  if (!pool) { pool = []; h2Pools.set(key, pool); }
+  const session = await acquireSession(url, options, pool);
+  // Saturated pool: borrow a fresh HTTP/1.1 connection instead of failing the request.
+  if (!session) return http1Request(url, options);
+  const client = session.client;
+  const requestHeaders = {
+    ':method': method,
+    ':path': `${url.pathname}${url.search}`,
+    ':authority': url.host,
+    ':scheme': url.protocol.replace(':', ''),
+    ...headers
+  };
+  let req;
+  try {
+    req = client.request(requestHeaders);
+  } catch (error) {
+    session.closed = true;
+    const index = pool.indexOf(session);
+    if (index !== -1) pool.splice(index, 1);
+    try { client.close(); } catch { /* ignore */ }
+    throw error;
+  }
+  session.active += 1;
+  session.lastUsed = Date.now();
+
+  let settled = false;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    session.active = Math.max(0, session.active - 1);
+    session.lastUsed = Date.now();
+    if (session.dedicated) setTimeout(() => { try { session.client.close(); } catch { /* already closed */ } }, 25).unref?.();
+  };
+
+  return new Promise((resolve, reject) => {
+    const fail = (error, retryable) => {
+      if (settled) return;
+      settled = true;
+      session.pending.delete(fail);
+      try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { /* stream already closed */ }
+      if (retryable) error.h2Retryable = true;
+      reject(error);
+    };
+    session.pending.add(fail);
+    const detachAbort = abortOnce(signal, () => {
+      fail(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }), false);
+    });
+    req.on('close', () => {
+      detachAbort();
+      session.pending.delete(fail);
+      release();
+    });
+    req.on('response', (resHeaders) => {
+      settled = true;
+      session.pending.delete(fail);
+      resolve(responseObject(resHeaders[':status'] ?? 502, resHeaders, req, detachAbort));
+    });
+    req.on('error', (error) => {
+      detachAbort();
+      const retryable = false;
+      if (!settled && isH2ProtocolFailure(error) && session.active <= 1) {
+        session.closed = true;
+        const index = pool.indexOf(session);
+        if (index !== -1) pool.splice(index, 1);
+        try { client.close(); } catch { /* ignore */ }
+      }
+      fail(error, retryable);
+    });
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+const h2BrokenOrigins = new Set();
+
+function isH2ProtocolFailure(error) {
+  return error?.code === 'ERR_HTTP2_ERROR' || /Protocol error|GOAWAY|NGHTTP2/i.test(String(error?.message ?? ''));
+}
+
+export function h2DisabledFor(origin) { return h2BrokenOrigins.has(origin); }
+
+export async function requestUpstream(target, options = {}) {
+  const url = target instanceof URL ? target : new URL(target);
+  const { preferHttp2 = true } = options;
+  if (url.protocol === 'http:' || !preferHttp2 || h2BrokenOrigins.has(url.origin)) return http1Request(url, options);
+  try {
+    return await http2Request(url, options);
+  } catch (error) {
+    if (error instanceof H2Unavailable) {
+      h2BrokenOrigins.add(url.origin);
+      return http1Request(url, options);
+    }
+    if (isH2ProtocolFailure(error)) {
+      // Remember failures for diagnostics only; this request is never replayed.
+      h2BrokenOrigins.add(url.origin);
+    }
+    throw error;
+  }
+}

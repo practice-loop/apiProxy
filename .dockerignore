@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+!.env.example
+data/
+.git/
+.github/
+.railway/
+docs/
+test/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.master-key
+coverage/
+dist/

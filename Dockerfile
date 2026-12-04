@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+FROM node:24-alpine
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 DATABASE_PATH=/app/data/gateway.db
+RUN apk add --no-cache su-exec
+WORKDIR /app
+COPY package.json ./
+COPY src ./src
+COPY public ./public
+COPY scripts/docker-entrypoint.sh scripts/healthcheck.mjs ./scripts/
+RUN sed -i 's/\r$//' scripts/docker-entrypoint.sh && chmod +x scripts/docker-entrypoint.sh \
+    && mkdir -p /app/data && chown -R node:node /app
+USER node
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD ["node", "scripts/healthcheck.mjs"]
+ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]
+CMD ["node", "--env-file-if-exists=.env", "src/server.js"]

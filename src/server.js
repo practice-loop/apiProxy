@@ -1,0 +1,707 @@
+import http from 'node:http';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse, parseSseFrames, sseFrameData, UnsupportedFeatureError } from './protocol.js';
+import { store } from './store.js';
+import { createSecretBox, SecretBoxError } from './secrets.js';
+import { buildUpstreamHeaders, PROFILE_NAMES, upstreamTransport } from './fingerprint.js';
+import { normalizePrivacyConfig, redactDeep } from './redact.js';
+import { requestUpstream } from './transport.js';
+import { anthropicRequestToChat, responsesRequestToChat, chatToAnthropicMessage, chatToResponsesObject } from './translate.js';
+import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders } from './stream.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const config = {
+  host: process.env.HOST ?? '127.0.0.1', port: Number(process.env.PORT ?? 8787),
+  legacyUpstream: (process.env.UPSTREAM_BASE_URL ?? '').replace(/\/+$/, ''), legacyUpstreamKey: process.env.UPSTREAM_API_KEY ?? '',
+  legacyModels: (process.env.MODELS ?? '').split(',').map((x) => x.trim()).filter(Boolean),
+  proxyKey: process.env.PROXY_API_KEY ?? '', adminKey: process.env.ADMIN_API_KEY ?? '', masterKey: process.env.MASTER_KEY ?? '',
+  masterKeyFile: resolve(process.env.MASTER_KEY_FILE ?? `${process.env.DATABASE_PATH ?? 'data/gateway.db'}.master-key`),
+  timeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS ?? 120000), maxBody: Number(process.env.MAX_BODY_BYTES ?? 8 * 1024 * 1024)
+};
+const json = (res, status, payload, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(payload)); };
+const errorBody = (message, type, code) => ({ error: { message, type, ...(code ? { code } : {}) } });
+const apiError = (status, message, code) => Object.assign(new Error(message), { status, code });
+const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(config.host);
+function bearerToken(header) { return header?.match(/^Bearer\s+(.+)$/i)?.[1] ?? ''; }
+function safeEqual(aValue, bValue) { const a = Buffer.from(String(aValue)); const b = Buffer.from(String(bValue)); return a.length === b.length && timingSafeEqual(a, b); }
+function bearerMatches(header, expected) { return Boolean(expected) && safeEqual(bearerToken(header), expected); }
+const secretBox = createSecretBox({ masterKey: config.masterKey, masterKeyFile: config.masterKeyFile });
+
+function hashApiKey(key) { return createHash('sha256').update(key).digest('hex'); }
+function constantHashMatches(candidate, digest) { const a = Buffer.from(hashApiKey(candidate), 'hex'); const b = Buffer.from(digest, 'hex'); return a.length === b.length && timingSafeEqual(a, b); }
+async function readBody(req, limit = config.maxBody) {
+  const chunks = []; let size = 0;
+  for await (const chunk of req) { size += chunk.length; if (size > limit) throw apiError(413, 'Request body too large', 'request_too_large'); chunks.push(chunk); }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw apiError(400, 'Request body must be valid JSON', 'invalid_json'); }
+}
+function makeSignal(res) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(Object.assign(new Error('Upstream request timed out'), { name: 'TimeoutError' })), config.timeoutMs); timeout.unref?.();
+  const onClose = () => { if (!res.writableEnded) controller.abort(new Error('Client disconnected')); }; res.once('close', onClose);
+  return { signal: controller.signal, cleanup: () => { clearTimeout(timeout); res.off('close', onClose); } };
+}
+function normalizeBaseUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048) throw apiError(400, 'base_url must be a valid URL', 'invalid_base_url');
+  let url; try { url = new URL(value.trim()); } catch { throw apiError(400, 'base_url must be a valid URL', 'invalid_base_url'); }
+  const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !localHttp) throw apiError(400, 'Upstream URLs must use HTTPS; HTTP is accepted for loopback development only', 'invalid_base_url');
+  if (url.username || url.password || url.search || url.hash) throw apiError(400, 'base_url must not contain credentials, query parameters, or fragments', 'invalid_base_url');
+  return url.toString().replace(/\/+$/, '');
+}
+function headersFor(route, apiKey, requestId, accept, inbound) {
+  const built = buildUpstreamHeaders({
+    fingerprint: route.fingerprint ?? 'auto',
+    protocol: route.protocol ?? 'responses',
+    apiKey,
+    inbound,
+    accept,
+    extraHeaders: route.extra_headers ?? null
+  });
+  return { ...built.headers, 'x-request-id': requestId };
+}
+function transportOptions(route) {
+  return upstreamTransport(route.fingerprint ?? 'auto');
+}
+const keyCache = new Map();
+function upstreamKey(route) {
+  if (route.legacy_api_key) return route.legacy_api_key;
+  const enc = route.upstream_api_key_enc;
+  const hit = keyCache.get(enc);
+  if (hit && Date.now() - hit.at < 60000) return hit.key;
+  const key = secretBox.decrypt(enc);
+  if (keyCache.size > 64) keyCache.clear();
+  keyCache.set(enc, { key, at: Date.now() });
+  return key;
+}
+function endpointFor(route, clientPath = '/responses') {
+  const base = route.upstream_base_url.replace(/\/+$/, '');
+  if (route.protocol === 'raw') return `${base}${clientPath}`;
+  if (route.protocol === 'anthropic') return `${base.endsWith('/v1') ? base : `${base}/v1`}/messages`;
+  return `${base}${route.protocol === 'openai' ? '/chat/completions' : '/responses'}`;
+}
+function applyPassthrough(payload, input, fields) {
+  // 数据驱动的新上游适配：字段名在管理台配置，不改代码。
+  if (!Array.isArray(fields) || !fields.length || !input || typeof input !== 'object') return payload;
+  for (const field of fields) {
+    if (typeof field !== 'string' || !field) continue;
+    if (input[field] !== undefined) payload[field] = structuredClone(input[field]);
+  }
+  return payload;
+}
+function makeProviderRequest(route, input, clientPath = '/responses') {
+  const protocol = route.protocol ?? 'responses';
+  if (protocol === 'raw') {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UnsupportedFeatureError('request body format');
+    const payload = { ...input };
+    if (typeof payload.model === 'string' && route.upstream_model) payload.model = route.upstream_model;
+    return applyPassthrough(payload, input, route.request_passthrough);
+  }
+  let payload;
+  if (protocol === 'openai') {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string' || !Array.isArray(input.messages)) throw new UnsupportedFeatureError('model and messages[] are required');
+    payload = { ...input, model: route.upstream_model };
+  } else if (protocol === 'anthropic') payload = { ...chatRequestToAnthropic(input), model: route.upstream_model };
+  else payload = { ...chatRequestToResponses(input), model: route.upstream_model };
+  return applyPassthrough(payload, input, route.request_passthrough);
+}
+function cleanUpstreamError(text, status) {
+  let parsed; try { parsed = JSON.parse(text); } catch { parsed = null; }
+  if (parsed?.error && typeof parsed.error === 'object') return parsed;
+  if (parsed?.type === 'error' && parsed.error) return { error: { message: parsed.error.message ?? 'Upstream error', type: parsed.error.type ?? 'upstream_error' } };
+  return errorBody(text.slice(0, 2000) || `Upstream returned HTTP ${status}`, 'upstream_error', `upstream_${status}`);
+}
+function apiKeyIdentity(req) {
+  const token = bearerToken(req.headers.authorization) || (typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '');
+  if (config.proxyKey && safeEqual(token, config.proxyKey)) return { prefix: 'env', allowedModels: null };
+  const match = token.match(/^gw_([a-f0-9]{12})\.([A-Za-z0-9_-]{43})$/); if (!match) return null;
+  const row = store.getApiKeyByPrefix(match[1]);
+  if (!row || !row.enabled || !constantHashMatches(token, row.secret_hash)) return null;
+  store.touchApiKey(row.id);
+  return { prefix: row.prefix, allowedModels: row.allowed_models ? JSON.parse(row.allowed_models) : null };
+}
+function recordRequest(data) { try { store.recordRequest(data); } catch (error) { console.error(`request log write failed (${data.requestId}): ${error.message}`); } }
+function requireObject(body) { if (!body || typeof body !== 'object' || Array.isArray(body)) throw apiError(400, 'Request body must be a JSON object', 'invalid_body'); return body; }
+function validateName(value, label) { if (typeof value !== 'string' || !value.trim() || value.trim().length > 120) throw apiError(400, `${label} must contain 1–120 characters`, 'invalid_field'); return value.trim(); }
+function validateModel(value, label) { if (typeof value !== 'string' || !value.trim() || value.trim().length > 160 || /[\u0000-\u001f]/.test(value)) throw apiError(400, `${label} must contain 1–160 printable characters`, 'invalid_model'); return value.trim(); }
+function parseEnabled(value, fallback = true) { if (value === undefined) return fallback; if (typeof value !== 'boolean') throw apiError(400, 'enabled must be a boolean', 'invalid_field'); return value; }
+function parseWeight(value, fallback = 1) { const weight = value === undefined ? fallback : Number(value); if (!Number.isInteger(weight) || weight < 1 || weight > 1000) throw apiError(400, 'weight must be an integer between 1 and 1000', 'invalid_weight'); return weight; }
+function parseAllowedModels(value) {
+  if (value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0)) return null;
+  const models = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null;
+  if (!models || models.length > 100) throw apiError(400, 'models must be an array or comma-separated string', 'invalid_models');
+  return [...new Set(models.map((model) => validateModel(model, 'model')))];
+}
+function requireAdmin(req) {
+  if (!config.adminKey) throw apiError(503, 'ADMIN_API_KEY is not configured', 'admin_unconfigured');
+  if (!bearerMatches(req.headers.authorization, config.adminKey)) throw apiError(401, 'Admin authentication failed', 'admin_authentication_error');
+}
+function adminError(res, error) {
+  const status = error.status ?? (String(error.message).includes('UNIQUE constraint failed') ? 409 : 500);
+  return json(res, status, errorBody(status === 500 ? 'Internal admin API error' : error.message, status >= 500 ? 'internal_error' : 'invalid_request_error', error.code));
+}
+function modelResult(id) { return { id, object: 'model', created: 0, owned_by: 'gateway' }; }
+function getModelIds(identity) {
+  return store.listPublicModels(identity?.allowedModels ?? null);
+}
+async function listModels(req, res, requestId, identity, modelId = null) {
+  const ids = getModelIds(identity);
+  if (modelId) return ids.includes(modelId) ? json(res, 200, modelResult(modelId)) : json(res, 404, errorBody(`Model '${modelId}' not found`, 'invalid_request_error', 'model_not_found'));
+  return json(res, 200, { object: 'list', data: ids.map(modelResult) });
+}
+const weightState = new Map();
+function selectWeightedRoute(model, routes) {
+  const ordered = [...routes].sort((a, b) => a.id.localeCompare(b.id));
+  let state = weightState.get(model); if (!state) state = new Map();
+  const ids = new Set(ordered.map((route) => route.id)); for (const id of state.keys()) if (!ids.has(id)) state.delete(id);
+  const total = ordered.reduce((sum, route) => sum + route.weight, 0); let selected = null;
+  for (const route of ordered) { const score = (state.get(route.id) ?? 0) + route.weight; state.set(route.id, score); if (!selected || score > selected.score) selected = { route, score }; }
+  state.set(selected.route.id, selected.score - total); weightState.set(model, state); return selected.route;
+}
+function legacyRoute(model) {
+  if (!config.legacyUpstream || !config.legacyUpstreamKey || !config.legacyModels.includes(model)) return null;
+  return { id: `legacy-${model}`, protocol: 'responses', upstream_id: 'legacy', upstream_name: 'Legacy environment upstream', upstream_base_url: config.legacyUpstream, upstream_model: model, legacy_api_key: config.legacyUpstreamKey };
+}
+function parsePrivacyColumn(value) {
+  if (!value) return null;
+  if (typeof value === 'object') return value;
+  try { return JSON.parse(value); } catch { return null; }
+}
+function pickRoute(model) {
+  let selected = null;
+  const routes = store.getRoutesForModel(model);
+  if (routes.length) selected = selectWeightedRoute(model, routes);
+  else if (store.hasModelRoutes(model)) return null;
+  else {
+    const legacy = legacyRoute(model);
+    if (legacy) return legacy;
+    const matched = store.findAutoRouteUpstreamsForModel(model);
+    const pool = matched.length ? matched : store.listAutoRouteUpstreams();
+    if (!pool.length) return null;
+    const candidates = pool.map((upstream) => ({
+      id: `auto:${upstream.id}`,
+      upstream_id: upstream.id,
+      upstream_name: upstream.name,
+      upstream_base_url: upstream.base_url,
+      upstream_protocol: upstream.protocol,
+      protocol: upstream.protocol,
+      upstream_api_key_enc: upstream.api_key_enc,
+      upstream_model: model,
+      weight: 1,
+      auto: true,
+      privacy_config: parsePrivacyColumn(upstream.privacy_config)
+    }));
+    selected = selectWeightedRoute(`auto:${model}`, candidates);
+  }
+  if (selected) selected.privacy_config = parsePrivacyColumn(selected.privacy_config);
+  return selected;
+}
+function guardPrivacy(payload, route) {
+  const privacy = route.privacy_config;
+  if (!privacy || privacy.enabled === false) return payload;
+  const outcome = redactDeep(payload, privacy, config.masterKey);
+  if (outcome.blocked.length) throw Object.assign(new Error(`隐私策略拦截出站：命中硬拦截类别 ${[...new Set(outcome.blocked)].join('、')}，内容未发送到上游`), { code: 'privacy_blocked' });
+  if (outcome.changes) console.info(`privacy: ${route.upstream_name ?? route.upstream_id} 出站脱敏 ${outcome.changes} 处（${privacy.action ?? 'mask'}）`);
+  return outcome.value;
+}
+function chatUsage(response) { const usage = response?.usage ?? {}; return { prompt_tokens: usage.input_tokens ?? 0, completion_tokens: usage.output_tokens ?? 0, total_tokens: usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)) }; }
+function sendSse(res, payload) { res.write(`data: ${JSON.stringify(payload)}\n\n`); }
+function chatChunk(id, created, model, delta, reason = null) { return { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: reason }] }; }
+async function streamOpenAI(upstream, res, model) {
+  if (!upstream.body) return { status: 502, usage: null };
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+  const decoder = new TextDecoder(); let buffer = '';
+  const consume = (chunk) => {
+    buffer += chunk; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
+    for (const frame of parsed.frames) { const data = sseFrameData(frame); if (data === '[DONE]') { res.write('data: [DONE]\n\n'); continue; } if (!data) continue; try { const payload = JSON.parse(data); payload.model = model; sendSse(res, payload); } catch { /* ignore malformed upstream frame */ } }
+  };
+  try { for await (const chunk of upstream.body) consume(decoder.decode(chunk, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); res.end(); return { status: 200, usage: null }; }
+  catch (error) { if (!res.destroyed) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage: null }; }
+}
+async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
+  if (!upstream.body) return { status: 502, usage: null };
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+  const decoder = new TextDecoder(); let buffer = ''; let id = `chatcmpl-${requestId}`; const created = Math.floor(Date.now() / 1000);
+  let started = false; let ended = false; let reason = 'stop'; let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  const chunk = (delta, finish = null) => { if (!started) { started = true; sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } sendSse(res, chatChunk(id, created, model, delta, finish)); };
+  const consume = (input) => {
+    buffer += input; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
+    for (const frame of parsed.frames) {
+      const data = sseFrameData(frame); if (!data) continue; let event; try { event = JSON.parse(data); } catch { continue; }
+      switch (event.type) {
+        case 'message_start': id = `chatcmpl-${event.message?.id ?? requestId}`; usage.prompt_tokens = event.message?.usage?.input_tokens ?? 0; break;
+        case 'content_block_start': if (event.content_block?.type === 'tool_use') chunk({ tool_calls: [{ index: event.index ?? 0, id: event.content_block.id, type: 'function', function: { name: event.content_block.name, arguments: '' } }] }); break;
+        case 'content_block_delta':
+          if (event.delta?.type === 'text_delta') chunk({ content: event.delta.text ?? '' });
+          else if (event.delta?.type === 'thinking_delta') chunk({ reasoning_content: event.delta.thinking ?? '' });
+          if (event.delta?.type === 'input_json_delta') chunk({ tool_calls: [{ index: event.index ?? 0, function: { arguments: event.delta.partial_json ?? '' } }] });
+          break;
+        case 'message_delta': {
+          const stop = event.delta?.stop_reason; reason = stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop';
+          usage.completion_tokens = event.usage?.output_tokens ?? 0; usage.total_tokens = usage.prompt_tokens + usage.completion_tokens; break;
+        }
+        case 'message_stop':
+          if (!started) chunk({}); chunk({}, reason);
+          if (includeUsage) sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage });
+          res.end('data: [DONE]\n\n'); ended = true; break;
+        case 'error': throw new Error(event.error?.message ?? 'Anthropic stream failed');
+      }
+    }
+  };
+  try { for await (const bytes of upstream.body) consume(decoder.decode(bytes, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); if (!ended && !res.destroyed) { sendSse(res, { error: { message: 'Anthropic stream ended without message_stop', type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); return { status: 502, usage }; } return { status: 200, usage }; }
+  catch (error) { if (!res.destroyed && !res.writableEnded) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage }; }
+}
+async function streamResponses(upstream, res, requestId, model, includeUsage) {
+  if (!upstream.body) return { status: 502, usage: null };
+  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+  const decoder = new TextDecoder(); let buffer = ''; let response = null; let started = false; let textSent = false; let toolIndexes = new Map();
+  let id = `chatcmpl-${requestId}`; let created = Math.floor(Date.now() / 1000); let reason = 'stop'; let usage = null;
+  const chunk = (delta, finish = null) => { if (!started) { started = true; sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } sendSse(res, chatChunk(id, created, model, delta, finish)); };
+  const consume = (input) => {
+    buffer += input; const parsed = parseResponsesSse(buffer); buffer = parsed.rest;
+    for (const event of parsed.events) {
+      if (event.type === 'malformed_upstream_event') continue;
+      if (event.type === 'response.created' || event.type === 'response.in_progress') { response = event.response ?? response; if (response?.id) id = `chatcmpl-${response.id.replace(/^resp_/, '')}`; if (response?.created_at) created = response.created_at; }
+      else if (event.type === 'response.output_text.delta') { textSent = true; chunk({ content: event.delta ?? '' }); }
+      else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') chunk({ reasoning_content: event.delta ?? '' });
+      else if (event.type === 'response.refusal.delta') chunk({ refusal: event.delta ?? '' });
+      else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') { const index = event.output_index ?? toolIndexes.size; toolIndexes.set(event.item.id, index); chunk({ tool_calls: [{ index, id: event.item.call_id, type: 'function', function: { name: event.item.name ?? '', arguments: '' } }] }); }
+      else if (event.type === 'response.function_call_arguments.delta') { const index = toolIndexes.get(event.item_id); if (index !== undefined) chunk({ tool_calls: [{ index, function: { arguments: event.delta ?? '' } }] }); }
+      else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+        response = event.response ?? response; const output = response?.output ?? []; const text = output.filter((item) => item.type === 'message').flatMap((item) => item.content ?? []).filter((part) => part.type === 'output_text').map((part) => part.text ?? '').join('');
+        if (!textSent && text) chunk({ content: text });
+        const calls = output.filter((item) => item.type === 'function_call');
+        for (let i = 0; i < calls.length; i++) if (!toolIndexes.has(calls[i].id)) chunk({ tool_calls: [{ index: i, id: calls[i].call_id, type: 'function', function: { name: calls[i].name, arguments: calls[i].arguments ?? '{}' } }] });
+        reason = calls.length ? 'tool_calls' : response?.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : 'stop';
+        usage = chatUsage(response);
+      } else if (event.type === 'response.failed' || event.type === 'error') throw new Error(event.error?.message ?? 'Responses stream failed');
+    }
+  };
+  try { for await (const bytes of upstream.body) consume(decoder.decode(bytes, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); if (res.destroyed) return { status: 499, usage }; if (!['completed', 'incomplete'].includes(response?.status)) { sendSse(res, { error: { message: 'Responses stream ended without completed response', type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); return { status: 502, usage }; } if (!started) chunk({}); chunk({}, reason); if (includeUsage && usage) sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage }); res.end('data: [DONE]\n\n'); return { status: 200, usage }; }
+  catch (error) { if (!res.destroyed) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage }; }
+}
+async function handleChat(req, res, requestId, identity) {
+  const started = Date.now(); let input; let selected = null; let logged = false;
+  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return json(res, error.status ?? 400, errorBody(error.message, 'invalid_request_error', error.code)); }
+  if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return json(res, 400, errorBody('Request body must contain model and be a JSON object', 'invalid_request_error')); }
+  if (identity.allowedModels && !identity.allowedModels.includes(input.model)) { log(403); return json(res, 403, errorBody(`API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied')); }
+  selected = pickRoute(input.model);
+  if (!selected) { log(404); return json(res, 404, errorBody(`Model '${input.model}' is not configured`, 'invalid_request_error', 'model_not_found')); }
+  const protocol = selected.protocol ?? 'responses'; let payload;
+  try { payload = makeProviderRequest(selected, input, '/chat/completions'); } catch (error) { log(400); return json(res, 400, errorBody(error.message, 'invalid_request_error')); }
+  try { payload = guardPrivacy(payload, selected); } catch (error) { log(400); return json(res, 400, errorBody(error.message, 'privacy_error', 'privacy_blocked')); }
+  let key; try { key = upstreamKey(selected); } catch (error) { log(503); return json(res, 503, errorBody(error.message, 'service_unavailable', 'credential_unavailable')); }
+  const abort = makeSignal(res); let upstream;
+  const outbound = headersFor(selected, key, requestId, input.stream ? 'text/event-stream' : 'application/json', req.headers);
+  const transport = transportOptions(selected);
+  try { upstream = await requestUpstream(endpointFor(selected, '/chat/completions'), { method: 'POST', headers: outbound, body: JSON.stringify(payload), signal: abort.signal, tls: transport.tls, h2: transport.h2 }); }
+  catch (error) { abort.cleanup(); if (res.destroyed) { log(499); return; } log(502); return json(res, 502, errorBody('Could not reach upstream API endpoint', 'upstream_error', error.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_unavailable')); }
+  if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
+  if (!upstream.ok) { abort.cleanup(); const status = upstream.status; const body = cleanUpstreamError(await upstream.text(), status); log(status); return json(res, status, body, { 'x-upstream-status': String(status) }); }
+  if (input.stream) {
+    try {
+      const result = protocol === 'openai' || protocol === 'raw' ? await streamOpenAI(upstream, res, input.model) : protocol === 'anthropic' ? await streamAnthropic(upstream, res, requestId, input.model, input.stream_options?.include_usage === true) : await streamResponses(upstream, res, requestId, input.model, input.stream_options?.include_usage === true);
+      log(result.status, result.usage);
+    } finally { abort.cleanup(); }
+    return;
+  }
+  try {
+    let response; try { response = await upstream.json(); } catch { log(502); return json(res, 502, errorBody('Upstream returned invalid JSON', 'upstream_error')); }
+    if (!response || typeof response !== 'object' || Array.isArray(response)) { log(502); return json(res, 502, errorBody('Upstream returned an invalid completion object', 'upstream_error')); }
+    if (response.error || response.type === 'error') { log(502); return json(res, 502, response.error ? response : errorBody(response.error?.message ?? 'Upstream error', 'upstream_error')); }
+    let completion;
+    if (protocol === 'raw') { response.model = input.model; completion = response; }
+    else if (protocol === 'openai') {
+      if (!Array.isArray(response.choices)) { log(502); return json(res, 502, errorBody('OpenAI-compatible upstream response has no choices array', 'upstream_error')); }
+      response.model = input.model; completion = response;
+    } else if (protocol === 'anthropic') completion = anthropicToChatCompletion(response, input.model);
+    else {
+      if (!Array.isArray(response.output)) { log(502); return json(res, 502, errorBody('Responses upstream object has no output array', 'upstream_error')); }
+      completion = responsesToChatCompletion(response, input.model);
+    }
+    completion.model = input.model;
+    const usage = completion.usage ? { prompt_tokens: completion.usage.prompt_tokens ?? 0, completion_tokens: completion.usage.completion_tokens ?? 0 } : null;
+    log(200, usage); return json(res, 200, completion);
+  } finally { abort.cleanup(); }
+}
+
+function anthropicFailBody(message, type = 'invalid_request_error') {
+  return { type: 'error', error: { type, message } };
+}
+function failJson(res, format, status, message, type = 'invalid_request_error', code) {
+  return format === 'anthropic' ? json(res, status, anthropicFailBody(message, type)) : json(res, status, errorBody(message, type, code));
+}
+async function handleCountTokens(req, res, requestId, identity) {
+  let body;
+  try { body = await readBody(req); } catch (error) { return json(res, error.status ?? 400, anthropicFailBody(error.message)); }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string') return json(res, 400, anthropicFailBody('model is required'));
+  if (identity.allowedModels && !identity.allowedModels.includes(body.model)) return json(res, 403, anthropicFailBody(`API key does not have access to model '${body.model}'`, 'permission_error'));
+  const text = JSON.stringify(body.messages ?? '') + JSON.stringify(body.system ?? '') + JSON.stringify(body.tools ?? '');
+  return json(res, 200, { input_tokens: Math.max(1, Math.ceil(text.length / 3.6)) });
+}
+async function pipeRawResponse(upstream, res, requestId, log, abort) {
+  const headers = { 'cache-control': 'no-store', 'x-request-id': requestId };
+  const contentType = upstream.headers.get('content-type');
+  const contentEncoding = upstream.headers.get('content-encoding');
+  if (contentType) headers['content-type'] = contentType;
+  if (contentEncoding) headers['content-encoding'] = contentEncoding;
+  res.writeHead(upstream.status, headers);
+  try {
+    if (upstream.body) {
+      for await (const chunk of upstream.body) {
+        if (!res.write(chunk)) await once(res, 'drain');
+      }
+    }
+    res.end();
+    log(upstream.status);
+  } catch (error) {
+    log(502);
+    if (!res.destroyed) res.destroy(error);
+  } finally { abort.cleanup(); }
+}
+async function handleInbound(req, res, requestId, identity, format) {
+  const started = Date.now(); let input = null; let selected = null; let logged = false;
+  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return failJson(res, format, error.status ?? 400, error.message, 'invalid_request_error', error.code); }
+  if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return failJson(res, format, 400, 'Request body must contain model and be a JSON object'); }
+  if (identity.allowedModels && !identity.allowedModels.includes(input.model)) { log(403); return failJson(res, format, 403, `API key does not have access to model '${input.model}'`, 'permission_error', 'model_access_denied'); }
+  selected = pickRoute(input.model);
+  if (!selected) { log(404); return failJson(res, format, 404, `Model '${input.model}' is not configured`, 'invalid_request_error', 'model_not_found'); }
+  const protocol = selected.protocol ?? 'responses';
+  let chat = input;
+  if (protocol !== 'raw') {
+    try { chat = format === 'anthropic' ? anthropicRequestToChat(input) : responsesRequestToChat(input); }
+    catch (error) { log(400); return failJson(res, format, 400, error.message); }
+  }
+  let payload;
+  try {
+    payload = protocol === 'raw'
+      ? makeProviderRequest(selected, input, format === 'anthropic' ? '/messages' : '/responses')
+      : makeProviderRequest(selected, chat, format === 'anthropic' ? '/messages' : '/responses');
+  } catch (error) { log(400); return failJson(res, format, 400, error.message); }
+  try { payload = guardPrivacy(payload, selected); } catch (error) { log(400); return failJson(res, format, 400, error.message, 'privacy_error', 'privacy_blocked'); }
+  let key;
+  try { key = upstreamKey(selected); } catch (error) { log(503); return failJson(res, format, 503, error.message, 'service_unavailable', 'credential_unavailable'); }
+  const streaming = Boolean(protocol === 'raw' ? input.stream : chat.stream);
+  const abort = makeSignal(res);
+  const outbound = headersFor(selected, key, requestId, streaming ? 'text/event-stream' : 'application/json', req.headers);
+  const transport = transportOptions(selected);
+  let upstream;
+  try { upstream = await requestUpstream(endpointFor(selected, format === 'anthropic' ? '/messages' : '/responses'), { method: 'POST', headers: outbound, body: JSON.stringify(payload), signal: abort.signal, tls: transport.tls, h2: transport.h2 }); }
+  catch (error) { abort.cleanup(); if (res.destroyed) { log(499); return; } log(502); return failJson(res, format, 502, 'Could not reach upstream API endpoint', 'upstream_error', error.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_unavailable'); }
+  if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
+  if (!upstream.ok) {
+    abort.cleanup(); const status = upstream.status; const body = cleanUpstreamError(await upstream.text(), status); log(status);
+    const out = format === 'anthropic' ? anthropicFailBody(body?.error?.message ?? 'Upstream error', body?.error?.type ?? 'upstream_error') : body;
+    return json(res, status, out, { 'x-upstream-status': String(status) });
+  }
+  if (streaming) {
+    try {
+      res.writeHead(200, { ...sseHeaders(), 'x-request-id': requestId });
+      const writer = format === 'anthropic'
+        ? new AnthropicWriter(res, { model: input.model, inputTokens: Math.max(1, Math.ceil(JSON.stringify(chat.messages).length / 3.6)), id: `msg_${requestId}` })
+        : new ResponsesWriter(res, { model: input.model, id: `resp_${requestId}` });
+      let reason = 'stop';
+      const result = await pumpUpstream(upstream, protocol, {
+        onReasoning(delta) {
+          if (!delta) return;
+          if (typeof writer.reasoning === 'function') writer.reasoning(delta);
+          else if (typeof writer.thinking === 'function') writer.thinking(delta);
+        },
+        onDelta(delta) {
+          if (delta?.content) writer.text(delta.content);
+          else if (delta?.refusal) writer.text(delta.refusal);
+          for (const call of delta?.tool_calls ?? []) {
+            if (call.id) writer.toolStart(call.index ?? 0, call.id, call.function?.name ?? '');
+            if (call.function?.arguments) writer.toolArgs(call.index ?? 0, call.function.arguments);
+          }
+        },
+        onToolStart(key2, id, name) { writer.toolStart(key2, id, name); },
+        onToolArgs(key2, partial) { writer.toolArgs(key2, partial); },
+        onToolFinal(id, name, args) { writer.toolFinal?.(id, name, args); },
+        onFinishReason(r) { if (r) reason = r; }
+      });
+      log(result.error ? 502 : 200, result.usage);
+      if (result.error) writer.fail(result.error.message);
+      else writer.finish(reason, result.usage?.completion_tokens ?? 0, result.usage?.prompt_tokens ?? 0);
+    } finally { abort.cleanup(); }
+    return;
+  }
+  try {
+    if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
+    let response; try { response = await upstream.json(); } catch { log(502); return failJson(res, format, 502, 'Upstream returned invalid JSON', 'upstream_error'); }
+    if (!response || typeof response !== 'object' || Array.isArray(response)) { log(502); return failJson(res, format, 502, 'Upstream returned an invalid completion object', 'upstream_error'); }
+    if (response.error || response.type === 'error') { log(502); const message = response.error?.message ?? 'Upstream error'; return format === 'anthropic' ? json(res, 502, anthropicFailBody(message, response.error?.type ?? 'upstream_error')) : json(res, 502, response.error ? response : errorBody(message, 'upstream_error')); }
+    let completion;
+    if (protocol === 'raw') { response.model = input.model; completion = response; }
+    else if (protocol === 'openai') { if (!Array.isArray(response.choices)) { log(502); return failJson(res, format, 502, 'OpenAI-compatible upstream response has no choices array', 'upstream_error'); } response.model = input.model; completion = response; }
+    else if (protocol === 'anthropic') completion = anthropicToChatCompletion(response, input.model);
+    else { if (!Array.isArray(response.output)) { log(502); return failJson(res, format, 502, 'Responses upstream object has no output array', 'upstream_error'); } completion = responsesToChatCompletion(response, input.model); }
+    completion.model = input.model;
+    const out = format === 'anthropic' ? chatToAnthropicMessage(completion, input.model) : chatToResponsesObject(completion, input.model);
+    const usage = completion.usage ? { prompt_tokens: completion.usage.prompt_tokens ?? 0, completion_tokens: completion.usage.completion_tokens ?? 0 } : null;
+    log(200, usage);
+    return json(res, 200, out);
+  } finally { abort.cleanup(); }
+}
+function parseJsonColumn(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'object') return value;
+  try { const parsed = JSON.parse(value); return parsed && typeof parsed === 'object' ? parsed : null; } catch { return null; }
+}
+function parseUpstreamInput(body, existing = null) {
+  body = requireObject(body); const name = validateName(body.name, 'name'); const baseUrl = normalizeBaseUrl(body.base_url);
+  const protocol = body.protocol ?? existing?.protocol ?? 'responses';
+  if (!['responses', 'openai', 'anthropic', 'raw'].includes(protocol)) throw apiError(400, 'protocol must be responses, openai, anthropic, or raw', 'invalid_protocol');
+  const key = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+  if (!existing && !key) throw apiError(400, 'api_key is required when creating an upstream', 'api_key_required');
+  const autoRoute = body.auto_route === undefined ? (existing ? Boolean(existing.auto_route ?? 1) : true) : parseEnabled(body.auto_route);
+  const fingerprint = body.fingerprint === undefined ? (existing?.fingerprint ?? 'auto') : String(body.fingerprint).trim().toLowerCase();
+  if (!PROFILE_NAMES.includes(fingerprint)) throw apiError(400, `fingerprint must be one of: ${PROFILE_NAMES.join(', ')}`, 'invalid_fingerprint');
+  let extraHeaders = existing?.extra_headers ?? null;
+  if (body.extra_headers !== undefined) {
+    if (body.extra_headers === null || body.extra_headers === '') extraHeaders = null;
+    else if (typeof body.extra_headers === 'object' && !Array.isArray(body.extra_headers)) {
+      const entries = Object.entries(body.extra_headers);
+      if (entries.length > 50) throw apiError(400, 'extra_headers accepts at most 50 entries', 'invalid_headers');
+      extraHeaders = Object.fromEntries(entries.map(([headerName, headerValue]) => [String(headerName).trim().toLowerCase(), String(headerValue)]));
+    } else throw apiError(400, 'extra_headers must be a JSON object of header name to value', 'invalid_headers');
+  }
+  let requestPassthrough = parseJsonColumn(existing?.request_passthrough);
+  let privacyConfig = parseJsonColumn(existing?.privacy_config);
+  if (body.privacy_config !== undefined) {
+    if (body.privacy_config === null || body.privacy_config === '') privacyConfig = null;
+    else {
+      const normalized = normalizePrivacyConfig(body.privacy_config);
+      if (normalized.error) throw apiError(400, normalized.error, 'invalid_privacy_config');
+      privacyConfig = normalized.value;
+    }
+  }
+  if (body.request_passthrough !== undefined) {
+    if (body.request_passthrough === null || body.request_passthrough === '') requestPassthrough = null;
+    else {
+      const list = Array.isArray(body.request_passthrough) ? body.request_passthrough : String(body.request_passthrough).split(',');
+      const fields = [...new Set(list.map((field) => String(field).trim()).filter(Boolean))];
+      if (fields.length > 40) throw apiError(400, 'request_passthrough accepts at most 40 fields', 'invalid_field');
+      for (const field of fields) if (!/^[a-zA-Z0-9_.]{1,64}$/.test(field)) throw apiError(400, `invalid passthrough field '${field}'`, 'invalid_field');
+      requestPassthrough = fields;
+    }
+  }
+  return { name, baseUrl, protocol, encryptedKey: key ? secretBox.encrypt(key) : null, enabled: parseEnabled(body.enabled, existing ? Boolean(existing.enabled) : true), autoRoute, fingerprint, extraHeaders, requestPassthrough, privacyConfig };
+}
+function parseRouteInput(body) {
+  body = requireObject(body);
+  return { publicModel: validateModel(body.public_model, 'public_model'), upstreamId: validateName(body.upstream_id, 'upstream_id'), upstreamModel: validateModel(body.upstream_model, 'upstream_model'), weight: parseWeight(body.weight), enabled: parseEnabled(body.enabled) };
+}
+async function fetchUpstreamModels(upstream) {
+  const protocol = upstream.protocol ?? 'responses';
+  const base = String(upstream.base_url).replace(/\/+$/, '');
+  if (protocol === 'raw') throw apiError(400, 'Raw upstream has no standard model discovery endpoint; provide model IDs explicitly', 'model_discovery_unsupported');
+  const endpoint = protocol === 'anthropic' ? `${base.endsWith('/v1') ? base : `${base}/v1`}/models` : `${base}/models`;
+  let key;
+  try { key = upstream.legacy_api_key ?? secretBox.decrypt(upstream.api_key_enc); }
+  catch (error) { throw apiError(503, error.message, error.code ?? 'credential_unavailable'); }
+  let response;
+  const outbound = headersFor(upstream, key, randomUUID(), 'application/json');
+  const transport = transportOptions(upstream);
+  try { response = await requestUpstream(endpoint, { method: 'GET', headers: outbound, signal: AbortSignal.timeout(15000), tls: transport.tls, h2: transport.h2 }); }
+  catch (error) {
+    // Model discovery is read-only: retry once over HTTP/1.1 when HTTP/2 negotiation misbehaves.
+    try {
+      response = await requestUpstream(endpoint, { method: 'GET', headers: outbound, signal: AbortSignal.timeout(15000), preferHttp2: false });
+    } catch (retryError) {
+      throw apiError(502, `Model listing request to ${endpoint} failed: ${retryError.name === 'TimeoutError' ? 'timeout' : retryError.message}`, 'model_discovery_failed');
+    }
+  }
+  const text = await response.text();
+  if (!response.ok) throw apiError(502, `Upstream model listing returned HTTP ${response.status}: ${text.slice(0, 300)}`, 'model_discovery_failed');
+  let body; try { body = JSON.parse(text); } catch { throw apiError(502, 'Upstream model listing returned invalid JSON', 'model_discovery_failed'); }
+  const entries = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+  const seen = new Set(); const models = [];
+  for (const entry of entries) {
+    const id = typeof entry === 'string' ? entry : entry?.id ?? entry?.name ?? entry?.model;
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (!trimmed || trimmed.length > 160 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    models.push({ id: trimmed, display_name: entry?.display_name ?? entry?.displayname ?? null, created_at: Number.isFinite(entry?.created) ? entry.created : null });
+  }
+  return { endpoint, models };
+}
+const discoveryTasks = new Map();
+function discoveryConfigKey(upstream) {
+  return JSON.stringify([upstream.base_url, upstream.protocol, upstream.fingerprint, upstream.extra_headers, upstream.api_key_enc]);
+}
+async function discoverAndStore(upstream) {
+  const active = discoveryTasks.get(upstream.id);
+  const key = discoveryConfigKey(upstream);
+  if (active?.key === key) return active.task;
+  if (active) {
+    try { await active.task; } catch { /* retry using the newest saved channel configuration */ }
+    const latest = store.getUpstream(upstream.id);
+    if (!latest) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+    return discoverAndStore(latest);
+  }
+    const task = (async () => {
+      const { endpoint, models } = await fetchUpstreamModels(upstream);
+      const latest = store.getUpstream(upstream.id);
+      if (!latest) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      if (discoveryConfigKey(latest) !== key) throw apiError(409, 'Upstream configuration changed during model discovery; stale results were discarded', 'stale_model_discovery');
+      store.replaceDiscoveredModels(upstream.id, models);
+      console.log(`model discovery: ${models.length} models from ${upstream.name} (${endpoint})`);
+      return models;
+    })();
+    discoveryTasks.set(upstream.id, { key, task });
+    try { return await task; }
+    finally { if (discoveryTasks.get(upstream.id)?.task === task) discoveryTasks.delete(upstream.id); }
+  }
+function importModels(upstreamId, modelIds, { weight = 1, prefix = '' } = {}) {
+  let created = 0; let skipped = 0; const createdModels = [];
+  for (const modelId of modelIds) {
+    const publicModel = `${prefix}${modelId}`;
+    if (store.hasRouteTriple(publicModel, upstreamId, modelId)) { skipped += 1; continue; }
+    store.createRoute({ id: randomUUID(), publicModel, upstreamId, upstreamModel: modelId, weight, enabled: true });
+    created += 1; createdModels.push(publicModel);
+  }
+  return { created, skipped, models: createdModels };
+}
+async function handleAdminApi(req, res, url) {
+  try {
+    requireAdmin(req); const path = url.pathname.replace(/^\/admin\/api/, '') || '/';
+    if (req.method === 'GET' && path === '/overview') return json(res, 200, store.getOverview());
+    if (path === '/upstreams' && req.method === 'GET') return json(res, 200, { data: store.listUpstreams() });
+    if (path === '/upstreams' && req.method === 'POST') {
+      const upstream = store.createUpstream({ id: randomUUID(), ...parseUpstreamInput(await readBody(req, 65536)) });
+      const stored = store.getUpstream(upstream.id);
+      discoverAndStore(stored).catch((error) => console.warn(`model discovery for ${stored.name} failed: ${error.message}`));
+      return json(res, 201, upstream);
+    }
+    const up = path.match(/^\/upstreams\/([\w-]+)$/);
+    if (up && req.method === 'PUT') {
+      const old = store.getUpstream(up[1]); if (!old) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      const updated = store.updateUpstream(old.id, parseUpstreamInput(await readBody(req, 65536), old));
+      discoverAndStore(store.getUpstream(updated.id)).catch((error) => console.warn(`model discovery for ${updated.name} failed: ${error.message}`));
+      return json(res, 200, updated);
+    }
+    if (up && req.method === 'DELETE') { if (!store.deleteUpstream(up[1])) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 200, { deleted: true }); }
+    const upModels = path.match(/^\/upstreams\/([\w-]+)\/models$/);
+    if (upModels && req.method === 'GET') {
+      if (!store.getUpstream(upModels[1])) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      return json(res, 200, { data: store.listDiscoveredModels().filter((row) => row.upstream_id === upModels[1]) });
+    }
+    const upDiscover = path.match(/^\/upstreams\/([\w-]+)\/discover$/);
+    if (upDiscover && req.method === 'POST') {
+      const upstream = store.getUpstream(upDiscover[1]); if (!upstream) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      if (upstream.protocol === 'raw') throw apiError(400, 'Raw upstream has no standard model discovery endpoint; provide model IDs explicitly', 'model_discovery_unsupported');
+      const models = await discoverAndStore(upstream);
+      return json(res, 200, { data: store.listDiscoveredModels().filter((row) => row.upstream_id === upstream.id), count: models.length });
+    }
+    const upImport = path.match(/^\/upstreams\/([\w-]+)\/import$/);
+    if (upImport && req.method === 'POST') {
+      const upstream = store.getUpstream(upImport[1]); if (!upstream) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      const body = await readBody(req, 65536).catch(() => ({}));
+      const requested = Array.isArray(body?.models) && body.models.length ? body.models.map((model) => validateModel(model, 'model')) : [];
+      let modelIds = requested;
+      if (!modelIds.length) {
+        const stored = store.listDiscoveredModels().filter((row) => row.upstream_id === upstream.id).map((row) => row.model_id);
+        if (stored.length) modelIds = stored;
+        else if (upstream.protocol === 'raw') throw apiError(400, 'Raw upstream has no standard model discovery endpoint; provide model IDs explicitly', 'model_discovery_unsupported');
+        else modelIds = (await discoverAndStore(upstream)).map((model) => model.id);
+      }
+      const weight = parseWeight(body?.weight);
+      const prefix = typeof body?.prefix === 'string' ? body.prefix.trim() : '';
+      if (prefix && prefix.length > 40) throw apiError(400, 'prefix must be at most 40 characters', 'invalid_field');
+      return json(res, 200, importModels(upstream.id, modelIds, { weight, prefix }));
+    }
+    if (path === '/routes' && req.method === 'GET') return json(res, 200, { data: store.listRoutes() });
+    if (path === '/routes' && req.method === 'POST') { const data = parseRouteInput(await readBody(req, 65536)); if (!store.getUpstream(data.upstreamId)) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 201, store.createRoute({ id: randomUUID(), ...data })); }
+    const route = path.match(/^\/routes\/([\w-]+)$/);
+    if (route && req.method === 'PUT') { if (!store.getRoute(route[1])) throw apiError(404, 'Route not found', 'route_not_found'); const data = parseRouteInput(await readBody(req, 65536)); if (!store.getUpstream(data.upstreamId)) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 200, store.updateRoute(route[1], data)); }
+    if (route && req.method === 'DELETE') { if (!store.deleteRoute(route[1])) throw apiError(404, 'Route not found', 'route_not_found'); return json(res, 200, { deleted: true }); }
+    if (path === '/keys' && req.method === 'GET') return json(res, 200, { data: store.listApiKeys() });
+    if (path === '/keys' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
+      const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
+      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), allowedModels }); return json(res, 201, { ...item, token });
+    }
+    const apiKey = path.match(/^\/keys\/([\w-]+)$/);
+    if (apiKey && req.method === 'DELETE') { if (!store.disableApiKey(apiKey[1])) throw apiError(404, 'Active API key not found', 'api_key_not_found'); return json(res, 200, { revoked: true }); }
+    throw apiError(404, 'Admin API route not found', 'not_found');
+  } catch (error) { return adminError(res, error); }
+}
+const assets = new Map([['/admin', ['index.html', 'text/html; charset=utf-8']], ['/admin/', ['index.html', 'text/html; charset=utf-8']], ['/admin/index.html', ['index.html', 'text/html; charset=utf-8']], ['/admin/app.js', ['app.js', 'text/javascript; charset=utf-8']], ['/admin/styles.css', ['styles.css', 'text/css; charset=utf-8']]]);
+function serveAdmin(res, pathname) {
+  const asset = assets.get(pathname); if (!asset) return false;
+  try {
+    const body = readFileSync(resolve(here, '../public/admin', asset[0]));
+    res.writeHead(200, { 'content-type': asset[1], 'cache-control': asset[0] === 'index.html' ? 'no-store' : 'public, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" });
+    res.end(body);
+  } catch { json(res, 503, errorBody('Admin UI assets are unavailable', 'service_unavailable')); }
+  return true;
+}
+async function handle(req, res) {
+  const requestId = randomUUID(); res.setHeader('x-request-id', requestId);
+  let url; try { url = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, errorBody('Malformed request URL', 'invalid_request_error')); }
+  if (req.method === 'GET' && url.pathname === '/healthz') return json(res, 200, { status: 'ok' });
+  if (req.method === 'GET' && serveAdmin(res, url.pathname)) return;
+  if (url.pathname.startsWith('/admin/api/')) return handleAdminApi(req, res, url);
+  if (!url.pathname.startsWith('/v1/')) return json(res, 404, errorBody('Not found', 'invalid_request_error', 'not_found'));
+  const identity = apiKeyIdentity(req); if (!identity) return json(res, 401, errorBody('Invalid API key', 'authentication_error'));
+  if (req.method === 'GET' && url.pathname === '/v1/models') return listModels(req, res, requestId, identity);
+  const match = req.method === 'GET' ? url.pathname.match(/^\/v1\/models\/([^/]+)$/) : null;
+  if (match) { let model; try { model = decodeURIComponent(match[1]); } catch { return json(res, 400, errorBody('Malformed model ID', 'invalid_request_error')); } return listModels(req, res, requestId, identity, model); }
+  if (req.method === 'POST' && url.pathname === '/v1/chat/completions') return handleChat(req, res, requestId, identity);
+  if (req.method === 'POST' && url.pathname === '/v1/responses') return handleInbound(req, res, requestId, identity, 'responses');
+  if (req.method === 'POST' && url.pathname === '/v1/messages') return handleInbound(req, res, requestId, identity, 'anthropic');
+  if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') return handleCountTokens(req, res, requestId, identity);
+  return json(res, 404, errorBody('Not found', 'invalid_request_error', 'not_found'));
+}
+if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('PORT must be an integer from 1 to 65535');
+if (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0) throw new Error('UPSTREAM_TIMEOUT_MS must be positive');
+if (!Number.isInteger(config.maxBody) || config.maxBody < 1) throw new Error('MAX_BODY_BYTES must be a positive integer');
+if (!config.adminKey) console.warn('ADMIN_API_KEY is unset; admin API requests return 503 until configured.');
+if (!config.masterKey) console.warn(`MASTER_KEY is unset; a stable key will be created at ${config.masterKeyFile}. Keep this file with the database across restarts.`);
+else console.warn(`Upstream credentials are encrypted with ${secretBox.source}. Keep MASTER_KEY stable across restarts.`);
+if (!isLoopback && !(config.adminKey.length >= 32 && config.proxyKey.length >= 32)) throw new Error('Set unique ADMIN_API_KEY and PROXY_API_KEY values of at least 32 characters before binding to a non-loopback host.');
+const server = http.createServer((req, res) => handle(req, res).catch((error) => {
+  if (res.headersSent || res.destroyed) { res.destroy(error); return; }
+  const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;
+  const message = status === 500 ? 'Internal server error' : error.message;
+  json(res, status, String(req.url ?? '').startsWith('/v1/messages') ? anthropicFailBody(message, status >= 500 ? 'api_error' : 'invalid_request_error') : errorBody(message, status >= 500 ? 'internal_error' : 'invalid_request_error', error.code));
+}));
+server.requestTimeout = config.timeoutMs + 5000;
+server.on('error', (error) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`Port ${config.port} on ${config.host} is already in use. Stop the process holding it or start with a free PORT.`);
+    console.error(`Windows: netstat -ano | findstr :${config.port}  then  taskkill /PID <pid> /F`);
+    console.error(`macOS/Linux: lsof -i :${config.port}  then  kill <pid>`);
+  } else if (error.code === 'EACCES') {
+    console.error(`Permission denied binding ${config.host}:${config.port}. Use a port above 1024 or grant the service account access.`);
+  } else {
+    console.error(`Gateway failed to listen on ${config.host}:${config.port}: ${error.message}`);
+  }
+  process.exit(1);
+});
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 0;
+server.listen(config.port, config.host, () => {
+  console.log(`responses-compat-gateway listening on http://${config.host}:${config.port}`);
+  // Refresh model lists in the background; this also probes transports so HTTP/2 quirks are learned early.
+  setTimeout(() => {
+    for (const summary of store.listUpstreams()) {
+      if (!summary.enabled) continue;
+      const row = store.getUpstream(summary.id);
+      if (row) discoverAndStore(row).catch((error) => console.warn(`model discovery for ${summary.name} failed: ${error.message}`));
+    }
+  }, 1500).unref();
+});
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+  try { store.flushPending(); } catch { /* best effort */ }
+  server.close(() => process.exit(0));
+});
+process.on('beforeExit', () => { try { store.flushPending(); } catch { /* best effort */ } });

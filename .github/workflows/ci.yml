@@ -1,0 +1,42 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - run: npm ci --prefix .railway
+      - run: npm run check --prefix .railway
+      - run: sh -n scripts/docker-entrypoint.sh
+      - run: docker build -t relay-ci .
+      - name: Verify volume permissions and dynamic-port healthcheck
+        shell: bash
+        run: |
+          trap 'docker rm -f relay-ci-smoke >/dev/null 2>&1 || true; docker volume rm relay-ci-data >/dev/null 2>&1 || true' EXIT
+          docker volume create relay-ci-data >/dev/null
+          docker run -d --name relay-ci-smoke --user 0 \
+            --mount source=relay-ci-data,target=/app/data \
+            -e PORT=8080 \
+            -e ADMIN_API_KEY=ci-only-admin-key-with-at-least-32-characters \
+            -e PROXY_API_KEY=ci-only-proxy-key-with-at-least-32-characters \
+            relay-ci >/dev/null
+          for attempt in {1..30}; do
+            if docker exec relay-ci-smoke node scripts/healthcheck.mjs; then break; fi
+            sleep 1
+          done
+          docker exec relay-ci-smoke node scripts/healthcheck.mjs
+          docker exec relay-ci-smoke sh -c 'grep -Eq "^Uid:[[:space:]]+1000" /proc/1/status'
+          docker restart relay-ci-smoke >/dev/null
+          for attempt in {1..30}; do
+            if docker exec relay-ci-smoke node scripts/healthcheck.mjs; then break; fi
+            sleep 1
+          done
+          docker exec relay-ci-smoke node scripts/healthcheck.mjs

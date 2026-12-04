@@ -1,0 +1,117 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizePrivacyConfig, redactDeep } from '../src/redact.js';
+
+const MASK = { enabled: true, action: 'mask', builtin: true, patterns: [], literals: [], block_classes: [], allowlist: [] };
+
+test('normalize 拒绝非法 action 与非法正则', () => {
+  assert.ok(normalizePrivacyConfig({ action: 'boom' }).error);
+  assert.ok(normalizePrivacyConfig({ patterns: ['[unclosed'] }).error);
+  assert.ok(normalizePrivacyConfig('not-object').error);
+  assert.deepEqual(normalizePrivacyConfig(null).value, null);
+});
+
+test('mask：手机号/身份证/邮箱/IP/sk-key/JWT/私钥/密码字段', () => {
+  const out = redactDeep({ text: '打13812345678，身份证11010119900307775X，邮箱zhangsan@example.com，IP 8.8.4.4，key sk-abcdefghij0123456789，token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456，密码"password":"supersecret123"，密钥-----BEGIN RSA PRIVATE KEY-----MIIabc-----END RSA PRIVATE KEY-----' }, MASK);
+  const t = out.value.text;
+  assert.ok(!t.includes('13812345678'));
+  assert.ok(t.includes('138****5678'));
+  assert.ok(!t.includes('11010119900307775X'));
+  assert.ok(!t.includes('zhangsan@example.com'));
+  assert.ok(t.includes('z***@example.com'));
+  assert.ok(!t.includes('8.8.4.4'));
+  assert.ok(t.includes('8.8.*.*'));
+  assert.ok(!t.includes('sk-abcdefghij0123456789'));
+  assert.ok(!t.includes('eyJhbGciOiJIUzI1NiJ9'));
+  assert.ok(!t.includes('supersecret123'));
+  assert.ok(t.includes('"password": "****"'));
+  assert.ok(!t.includes('MIIabc'));
+  assert.ok(out.changes >= 7);
+});
+
+test('银行卡：Luhn 通过才脱敏，普通长数字不动', () => {
+  const out = redactDeep({ a: '6222020200112233453', b: '1234567890123456789' }, MASK);
+  assert.ok(!out.value.a.includes('6222020200112233453'));
+  assert.ok(out.value.a.includes('6222********3453'));
+  assert.equal(out.value.b, '1234567890123456789');
+});
+
+test('literals 与 patterns 生效', () => {
+    const cfg = { ...MASK, literals: ['王小明', 'PROJ-3021'], patterns: ['PROJ-8734'] };
+  const out = redactDeep({ text: '负责人王小明，项目PROJ-3021与PROJ-8734' }, cfg);
+  assert.ok(!out.value.text.includes('王小明'));
+  assert.ok(!out.value.text.includes('PROJ-3021'));
+  assert.ok(!out.value.text.includes('PROJ-8734'));
+});
+
+test('hash 模式同值全程一致', () => {
+  const cfg = { ...MASK, action: 'hash' };
+  const a = redactDeep({ t: '联系13812345678' }, cfg).value.t;
+  const b = redactDeep({ t: '再联系13812345678' }, cfg).value.t;
+  const ha = a.match(/\[HASH:[0-9a-f]+\]/)[0];
+  assert.ok(b.includes(ha));
+});
+
+test('redact 模式占位符带序号', () => {
+  const out = redactDeep({ t: '13812345678 和 13987654321' }, { ...MASK, action: 'redact' }).value.t;
+  assert.ok(out.includes('#1]') && out.includes('#2]'));
+});
+
+test('block_classes 命中进 blocked，原文保留（由调用方拒发）', () => {
+  const cfg = { ...MASK, block_classes: ['api_key'] };
+  const out = redactDeep({ t: 'key sk-abcdefghij0123456789' }, cfg);
+  assert.deepEqual(out.blocked, ['api_key']);
+  assert.ok(out.value.t.includes('sk-abcdefghij0123456789'));
+});
+
+test('allowlist 原样豁免', () => {
+  const cfg = { ...MASK, allowlist: ['13812345678'] };
+  const out = redactDeep({ t: '打13812345678' }, cfg).value.t;
+  assert.ok(out.includes('13812345678'));
+});
+
+test('URL strings still mask sensitive data; literals apply to all strings', () => {
+  const cfg = { ...MASK, literals: ['王小明'] };
+  const out = redactDeep({ img: 'https://img.example.com/a.jpg?u=zhangsan@example.com', api: 'https://example.com/?key=sk-abcdefghij0123456789', t: '王小明的照片' }, cfg);
+  assert.ok(out.value.img.includes('z***@example.com'));
+  assert.ok(!out.value.api.includes('sk-abcdefghij0123456789'));
+  assert.ok(!out.value.t.includes('王小明'));
+});
+
+test('深遍历：嵌套 messages 数组全覆盖', () => {
+  const payload = { messages: [{ role: 'user', content: [{ type: 'text', text: '我的手机是13812345678' }] }] };
+  const out = redactDeep(payload, MASK);
+  assert.ok(JSON.stringify(out.value).includes('138****5678'));
+  assert.ok(!JSON.stringify(out.value).includes('13812345678'));
+});
+
+test('password-field rule masks structured object values by key', () => {
+  const out = redactDeep({ password: 'supersecret123', nested: { access_token: 'token-secret-value' }, normal: 'keep' }, MASK);
+  assert.equal(out.value.password, '****');
+  assert.equal(out.value.nested.access_token, '****');
+  assert.equal(out.value.normal, 'keep');
+  assert.ok(out.changes >= 2);
+});
+
+test('privacy booleans parse strictly and reject stringified unknown values', () => {
+  assert.equal(normalizePrivacyConfig({ enabled: 'false' }).value.enabled, false);
+  assert.equal(normalizePrivacyConfig({ builtin: 'false' }).value.builtin, false);
+  assert.ok(normalizePrivacyConfig({ enabled: '0' }).error);
+  assert.ok(normalizePrivacyConfig({ builtin: 0 }).error);
+});
+
+test('bounded custom quantifiers are accepted and catastrophic forms are rejected', () => {
+  assert.equal(normalizePrivacyConfig({ patterns: ['PROJ-\\d{4}'] }).value.patterns[0], 'PROJ-\\d{4}');
+  assert.ok(normalizePrivacyConfig({ patterns: ['(a+)+$'] }).error);
+  assert.ok(normalizePrivacyConfig({ patterns: ['(a|aa)+$'] }).error);
+  assert.ok(normalizePrivacyConfig({ patterns: [String.raw`\\1`] }).error);
+  assert.ok(normalizePrivacyConfig({ patterns: ['a{1,}'] }).error);
+  assert.ok(normalizePrivacyConfig({ patterns: ['a{1000000}'] }).error);
+});
+
+test('URL query string still masks API keys and JWTs', () => {
+  const out = redactDeep({ url: 'https://example.com/?key=sk-abcdefghij0123456789&token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456&mail=person@example.com' }, MASK);
+  assert.ok(!out.value.url.includes('sk-abcdefghij0123456789'));
+  assert.ok(!out.value.url.includes('eyJhbGciOiJIUzI1NiJ9'));
+  assert.ok(!out.value.url.includes('person@example.com'));
+});

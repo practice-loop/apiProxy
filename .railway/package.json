@@ -1,0 +1,13 @@
+{
+  "name": "relay-railway-config",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "railway": "3.20.3",
+    "typescript": "5.9.3",
+    "@types/node": "24.10.1"
+  }
+}
