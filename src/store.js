@@ -76,6 +76,7 @@ db.exec(`
     prefix TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     secret_hash TEXT NOT NULL,
+    secret_enc TEXT,
     allowed_models TEXT,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     created_at INTEGER NOT NULL,
@@ -112,6 +113,8 @@ if (!upstreamColumns.includes('fingerprint')) db.exec("ALTER TABLE upstreams ADD
 if (!upstreamColumns.includes('extra_headers')) db.exec('ALTER TABLE upstreams ADD COLUMN extra_headers TEXT');
 if (!upstreamColumns.includes('request_passthrough')) db.exec('ALTER TABLE upstreams ADD COLUMN request_passthrough TEXT');
 if (!upstreamColumns.includes('privacy_config')) db.exec('ALTER TABLE upstreams ADD COLUMN privacy_config TEXT');
+const apiKeyColumns = db.prepare('PRAGMA table_info(api_keys)').all().map((column) => column.name);
+if (!apiKeyColumns.includes('secret_enc')) db.exec('ALTER TABLE api_keys ADD COLUMN secret_enc TEXT');
 
 const safeUpstream = (row) => row ? ({
   id: row.id, name: row.name, base_url: row.base_url, protocol: row.protocol ?? 'responses',
@@ -243,18 +246,18 @@ export const store = {
   isDiscoveredAnywhere(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));
   },
-  createApiKey({ id, prefix, name, secretHash, allowedModels }) {
-    db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, 1, ?)`).run(id, prefix, name, secretHash, allowedModels ? JSON.stringify(allowedModels) : null, Date.now());
+  createApiKey({ id, prefix, name, secretHash, secretEnc = null, allowedModels }) {
+    db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`).run(id, prefix, name, secretHash, secretEnc, allowedModels ? JSON.stringify(allowedModels) : null, Date.now());
     return this.listApiKeys().find((row) => row.prefix === prefix);
   },
   createApiKeys(items) {
-    const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, 1, ?)`);
+    const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`);
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
-      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.allowedModels ? JSON.stringify(item.allowedModels) : null, now);
+      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.secretEnc, item.allowedModels ? JSON.stringify(item.allowedModels) : null, now);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
@@ -264,10 +267,13 @@ export const store = {
   getApiKeyByPrefix(prefix) {
     return db.prepare('SELECT * FROM api_keys WHERE prefix=?').get(prefix) ?? null;
   },
+  getApiKeyById(id) {
+    return db.prepare('SELECT * FROM api_keys WHERE id=?').get(id) ?? null;
+  },
   listApiKeys() {
-    return db.prepare('SELECT id, prefix, name, allowed_models, enabled, created_at, last_used_at FROM api_keys ORDER BY created_at DESC')
+    return db.prepare('SELECT id, prefix, name, secret_enc, allowed_models, enabled, created_at, last_used_at FROM api_keys ORDER BY created_at DESC')
       .all().map((row) => ({
-        id: row.id, prefix: row.prefix, name: row.name,
+        id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc),
         allowed_models: row.allowed_models ? JSON.parse(row.allowed_models) : null,
         enabled: Boolean(row.enabled), created_at: row.created_at, last_used_at: row.last_used_at
       }));

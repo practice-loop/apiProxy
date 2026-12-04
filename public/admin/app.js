@@ -114,7 +114,7 @@ function renderRoutes() {
 }
 function renderKeys() {
   const action = '<button class="button button-secondary" data-action="bulk-revoke-keys">批量吊销</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
-  const rows = state.keys.map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">无模型权限</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
+  const rows = state.keys.map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">无模型权限</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `${key.has_secret ? `<button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button>` : '<span class="muted">旧密钥</span>'}<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
   return `${heading('访问密钥', '创建独立客户端密钥，可限制可调用的公开模型。', action)}
     <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>密钥仅能调用已启用路由模型；新密钥只在创建时展示。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
@@ -331,6 +331,11 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     if (action === 'delete-route' && route) await removeItem(`/routes/${encodeURIComponent(id)}`, `删除模型路由“${route.public_model}”`, '模型路由已删除');
     if (action === 'add-key') keyForm();
     if (action === 'revoke-key' && key) await removeItem(`/keys/${encodeURIComponent(id)}`, `吊销密钥“${key.name}”`, '访问密钥已吊销');
+    if (action === 'copy-key' && key) {
+      const result = await api(`/keys/${encodeURIComponent(id)}/copy`, { method: 'POST' });
+      try { await navigator.clipboard.writeText(result.token); toast(`已复制密钥“${key.name}”`); }
+      catch { showCreatedKeys([{ name: key.name, token: result.token }]); }
+    }
     if (action === 'bulk-revoke-keys') {
       const ids = [...document.querySelectorAll('[data-key-select]:checked')].map((input) => input.value);
       if (!ids.length) { toast('先勾选要吊销的密钥', 'error'); return; }

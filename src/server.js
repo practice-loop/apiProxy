@@ -632,7 +632,7 @@ async function handleAdminApi(req, res, url) {
       const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
       if (!allowedModels?.length) throw apiError(400, 'At least one enabled routed model must be selected', 'models_required');
       const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), allowedModels }); return json(res, 201, { ...item, token });
+      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels }); return json(res, 201, { ...item, token });
     }
     if (path === '/keys/bulk' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536));
@@ -646,7 +646,7 @@ async function handleAdminApi(req, res, url) {
         if (!allowedModels?.length) throw apiError(400, 'Each bulk key must include at least one routed model', 'models_required');
         const prefix = randomBytes(6).toString('hex');
         const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), allowedModels, token };
+        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels, token };
       });
       if (created.some((item) => item.allowedModels.some((model) => !routed.includes(model)))) throw apiError(400, 'Every key model must have an enabled route', 'model_not_routed');
       store.createApiKeys(created);
@@ -657,6 +657,14 @@ async function handleAdminApi(req, res, url) {
       const body = requireObject(await readBody(req, 65536));
       if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string')) throw apiError(400, 'ids must contain 1–500 key IDs', 'invalid_ids');
       return json(res, 200, { revoked: store.disableApiKeys([...new Set(body.ids)]) });
+    }
+    const keyCopy = path.match(/^\/keys\/([\w-]+)\/copy$/);
+    if (keyCopy && req.method === 'POST') {
+      const key = store.getApiKeyById(keyCopy[1]);
+      if (!key || !key.enabled) throw apiError(404, 'Active API key not found', 'api_key_not_found');
+      if (!key.secret_enc) throw apiError(409, 'This key predates repeatable copying; revoke and create a replacement key', 'key_secret_unavailable');
+      try { return json(res, 200, { token: secretBox.decrypt(key.secret_enc) }); }
+      catch (error) { throw apiError(503, error.message, error.code ?? 'credential_unavailable'); }
     }
     const apiKey = path.match(/^\/keys\/([\w-]+)$/);
     if (apiKey && req.method === 'DELETE') { if (!store.disableApiKey(apiKey[1])) throw apiError(404, 'Active API key not found', 'api_key_not_found'); return json(res, 200, { revoked: true }); }

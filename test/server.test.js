@@ -213,6 +213,9 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const clientKey = await keyResponse.json();
   assert.match(clientKey.token, /^gw_[a-f0-9]{12}\.[A-Za-z0-9_-]{43}$/);
   assert.equal('secret_hash' in clientKey, false);
+  const copyKey = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' });
+  assert.equal(copyKey.status, 200);
+  assert.equal((await copyKey.json()).token, clientKey.token);
   const keyDisk = new DatabaseSync(join(tempDir, 'gateway.db'));
   const storedHash = keyDisk.prepare('SELECT secret_hash FROM api_keys WHERE id=?').get(clientKey.id).secret_hash;
   assert.notEqual(storedHash, clientKey.token);
@@ -228,6 +231,9 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const bulkKeys = await bulkKeysResponse.json();
   assert.equal(bulkKeys.data.length, 2);
   assert.ok(bulkKeys.data.every((key) => key.token.startsWith('gw_')));
+  const copiedBulkKey = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(bulkKeys.data[0].id)}/copy`, { method: 'POST' });
+  assert.equal(copiedBulkKey.status, 200);
+  assert.equal((await copiedBulkKey.json()).token, bulkKeys.data[0].token);
   const invalidBulkKey = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
     method: 'POST', body: JSON.stringify({ keys: [{ name: 'invalid', models: ['claude-haiku'] }] })
   });
