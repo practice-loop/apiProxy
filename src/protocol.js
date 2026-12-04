@@ -161,9 +161,15 @@ export function chatRequestToAnthropic(body) {
   const reasoningEffort = body.reasoning_effort ?? (typeof body.reasoning === 'object' && body.reasoning ? body.reasoning.effort : undefined);
   if (typeof body.thinking === 'object' && body.thinking !== null) budget = Number.isInteger(body.thinking.budget_tokens) ? body.thinking.budget_tokens : null;
   else if (typeof body.thinking === 'string' && body.thinking === 'enabled') budget = 4096;
-  else if (reasoningEffort !== undefined) budget = reasoningEffort === 'high' ? 8192 : reasoningEffort === 'medium' ? 4096 : reasoningEffort === 'low' ? 1024 : reasoningEffort === 'minimal' ? 512 : null;
+  if (reasoningEffort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)) throw new UnsupportedFeatureError(`Anthropic output_config.effort does not support '${reasoningEffort}'`);
+  if (!budget && reasoningEffort === 'low') budget = 1024;
+  else if (!budget && reasoningEffort === 'medium') budget = 4096;
+  else if (!budget && reasoningEffort === 'high') budget = 8192;
   const request = { model: body.model, max_tokens: budget ? Math.max(maxTokens, budget + 1024) : maxTokens, messages, stream: Boolean(body.stream) };
   if (budget) request.thinking = { type: 'enabled', budget_tokens: budget, ...(typeof body.thinking === 'object' && body.thinking?.display ? { display: body.thinking.display } : {}) };
+  const outputConfig = body.output_config && typeof body.output_config === 'object' && !Array.isArray(body.output_config) ? structuredClone(body.output_config) : {};
+  if (reasoningEffort === 'xhigh' || reasoningEffort === 'max') outputConfig.effort = reasoningEffort;
+  if (Object.keys(outputConfig).length) request.output_config = outputConfig;
   if (system.length) request.system = system.join('\n\n');
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.top_p = body.top_p;

@@ -105,6 +105,7 @@ export function anthropicRequestToChat(body) {
     if (budget) chat.reasoning_effort = budget >= 16384 ? 'high' : budget >= 4096 ? 'medium' : 'low';
     chat.thinking = body.thinking;
   }
+  if (body.output_config?.effort !== undefined) chat.reasoning_effort = body.output_config.effort;
   if (body.stream !== undefined) chat.stream = body.stream;
   if (body.metadata?.user_id) chat.user = body.metadata.user_id;
   if (Array.isArray(body.tools) && body.tools.length) {

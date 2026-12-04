@@ -125,6 +125,26 @@ test('converts Chat Completions requests and Anthropic Messages responses', () =
   assert.equal(completion.usage.total_tokens, 16);
 });
 
+test('forwards xhigh and max reasoning effort to Anthropic output_config', () => {
+  for (const effort of ['xhigh', 'max']) {
+    const result = chatRequestToAnthropic({
+      model: 'claude-opus',
+      messages: [{ role: 'user', content: 'Think carefully' }],
+      max_tokens: 2048,
+      reasoning_effort: effort,
+      output_config: { effort: 'high', format: { type: 'json_schema' } }
+    });
+    assert.deepEqual(result.output_config, { effort, format: { type: 'json_schema' } });
+    assert.equal(result.thinking, undefined);
+  }
+});
+
+test('rejects unsupported Anthropic reasoning effort rather than silently dropping it', () => {
+  assert.throws(() => chatRequestToAnthropic({
+    model: 'claude', messages: [], reasoning_effort: 'none'
+  }), /does not support 'none'/);
+});
+
 test('parses complete SSE frames and retains partial frame', () => {
   const result = parseResponsesSse('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hi"}\n\npartial');
   assert.equal(result.events[0].delta, 'Hi');

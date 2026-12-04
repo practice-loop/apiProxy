@@ -60,3 +60,16 @@ test('chat->anthropic 请求 reasoning_effort 折算 thinking budget 且 max_tok
   assert.equal(r.thinking.budget_tokens, 8192);
   assert.ok(r.max_tokens > 8192);
 });
+
+test('Anthropic xhigh/max effort maps to OpenAI reasoning_effort without downgrading', () => {
+  for (const effort of ['xhigh', 'max']) {
+    const chat = anthropicRequestToChat({
+      model: 'claude-opus', max_tokens: 2048,
+      output_config: { effort },
+      messages: [{ role: 'user', content: 'think' }]
+    });
+    assert.equal(chat.reasoning_effort, effort);
+    const responses = chatRequestToResponses(chat);
+    assert.equal(responses.reasoning.effort, effort);
+  }
+});

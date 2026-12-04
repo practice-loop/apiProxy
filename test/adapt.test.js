@@ -17,6 +17,18 @@ test('same-protocol Anthropic keeps thinking signatures and cache directives int
   assert.deepEqual(result.metadata, input.metadata);
 });
 
+test('cross-protocol Chat to Anthropic maps xhigh and max to output_config.effort', () => {
+  for (const effort of ['xhigh', 'max']) {
+    const result = adaptRequest(
+      { protocol: 'anthropic', upstream_model: 'claude-opus' },
+      { model: 'public', messages: [{ role: 'user', content: 'hello' }], reasoning_effort: effort },
+      'openai'
+    );
+    assert.equal(result.model, 'claude-opus');
+    assert.deepEqual(result.output_config, { effort });
+  }
+});
+
 test('cross-protocol Responses conversation state is explicitly rejected', () => {
   assert.throws(() => adaptRequest({ protocol: 'openai', upstream_model: 'model' }, { model: 'public', previous_response_id: 'resp_1' }, 'responses'), /conversation state/);
 });
