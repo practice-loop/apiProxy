@@ -9,7 +9,9 @@ COPY public ./public
 COPY scripts/docker-entrypoint.sh scripts/healthcheck.mjs ./scripts/
 RUN sed -i 's/\r$//' scripts/docker-entrypoint.sh && chmod +x scripts/docker-entrypoint.sh \
     && mkdir -p /app/data && chown -R node:node /app
-USER node
+# Start as root so a root-owned Railway volume can be prepared, then the
+# entrypoint drops to node. No variables are required for this to work.
+USER root
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD ["node", "scripts/healthcheck.mjs"]
 ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]

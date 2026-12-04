@@ -9,7 +9,7 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 - 构建：仓库根目录 `Dockerfile`，Node.js 24。
 - 网络：`HOST=0.0.0.0`，监听 Railway 注入的 `PORT`，健康检查 `/healthz`。
 - 数据：Volume 挂载 `/app/data`，`DATABASE_PATH=/app/data/gateway.db`，单副本。
-- 变量：初始管理员账户 `admin / 123456`；模板独立生成 `PROXY_API_KEY`、`MASTER_KEY`；`RAILWAY_RUN_UID=0` 让入口脚本修正卷权限后切换到 `node` 用户。
+- 变量：初始管理员账户 `admin / 123456`；`PROXY_API_KEY`、`MASTER_KEY` 可留空，留空时分别使用控制台创建的密钥和自动生成的主密钥。入口脚本修正卷权限后切换到 `node` 用户，无需额外变量。
 
 完整的 GitHub 部署、模板变量、模板分享按钮与更新步骤见 [Railway 部署指南](docs/railway.md)。[模板变量清单](.railway/template.env) 可直接粘贴到 Railway 模板编辑器；[基础设施定义](.railway/railway.ts) 已绑定 `practice-loop/apiProxy` 的 `main` 分支，开发工具依赖与网关运行时分开。模板需在 Railway 保存后生成真实一键部署链接。
 
@@ -19,7 +19,7 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 cp .env.example .env
 ```
 
-初始管理员账户为 `admin`，密码为 `123456`。配置 `PROXY_API_KEY`，启动：
+初始管理员账户为 `admin`，密码为 `123456`；`PROXY_API_KEY` 可留空，客户端改用控制台创建的密钥。启动：
 
 ```sh
 npm test
@@ -153,7 +153,7 @@ claude-model   Provider C  claude-sonnet      1
 - 上游 API key 使用 AES-256-GCM 加密；不写入浏览器、不出现在 API 回包和请求日志。
 - `MASTER_KEY` 可以为任意非空字符串；64 hex 视为原始密钥，其余用 scrypt（salt `relay-master-key-v1`）派生。也能从 `MASTER_KEY_FILE` 或默认数据库旁密钥文件读取；该文件同样需随数据库长期保存。
 - SQLite 默认路径 `./data/gateway.db`。本地数据目录仅允许服务账户读写；密钥文件按权限 0600 创建。
-- 绑定非 loopback 主机时配置独立强 `ADMIN_API_KEY` 与 `PROXY_API_KEY`，并在 TLS reverse proxy 后发布。
+- 绑定非 loopback 主机时建议修改初始密码并创建访问密钥，通过 TLS reverse proxy 发布。
 
 ## 环境变量
 

@@ -2,15 +2,17 @@
 
 项目包含 Docker 构建入口、动态端口健康检查、SQLite 持久化配置和 `.railway/railway.ts` 基础设施定义。运行时仍为 Node.js 24，无第三方 npm 运行时依赖。
 
-## 从 GitHub 部署
+## 一键部署
 
-1. 使用仓库 `https://github.com/practice-loop/apiProxy`，默认分支 `main`。仓库包含 `Dockerfile`，Railway 自动使用 Docker 构建。`.env`、`data/` 和数据库文件留在本地。
-2. 在 Railway 创建项目，选择 **Deploy from GitHub repo**，选择该仓库。
-3. 给服务挂载 Volume，路径为 `/app/data`，初始容量 1 GB；服务保持 **1 个副本**。
-4. 在 Variables 设置下表中的值。管理员初始账户为 `admin / 123456`；普通 GitHub 部署为 `PROXY_API_KEY`、`MASTER_KEY` 填入独立随机值，下方的 `${{secret(...)}}` 表达式用于模板编辑器。
-5. 设置 Healthcheck Path 为 `/healthz`，超时 60 秒；重启策略选 **On Failure**，最大重试 3 次。保留 Dockerfile 默认启动命令。
-6. 在 Networking 选择 **Generate Domain**。目标端口使用平台的 `PORT`，无需手动固定端口。
-7. 部署完成后打开 `https://[Railway 域名]/admin`，用账户 `admin`、密码 `123456` 登录，添加上游渠道。客户端 Base URL 填 `https://[Railway 域名]/v1`，API key 使用 `PROXY_API_KEY` 或控制台生成的 key。
+直接用仓库地址部署，不需要预填任何变量：
+
+1. 在 Railway 创建项目，选择 **Deploy from GitHub repo**，仓库 `https://github.com/practice-loop/apiProxy`，分支 `main`。Railway 检测到 `Dockerfile` 后使用 Docker 构建。
+2. 给服务挂载 Volume，路径 `/app/data`，1 GB；服务保持 **1 个副本**。
+3. 设置 Healthcheck Path `/healthz`，超时 60 秒；重启策略 **On Failure**，最多 3 次。启动命令留空，使用镜像 ENTRYPOINT / CMD。
+4. 在 Networking 选择 **Generate Domain**。监听端口取 Railway 注入的 `PORT`。
+5. 打开 `https://[Railway 域名]/admin`，用账户 `admin`、密码 `123456` 登录，添加上游渠道并创建访问密钥。
+
+客户端 Base URL 为 `https://[Railway 域名]/v1`。变量全部可选：`MASTER_KEY` 留空时自动在 `/app/data` 生成；`PROXY_API_KEY` 留空时只使用控制台创建的密钥；`ADMIN_API_KEY` 仅用于覆盖首次初始化的密码。
 
 ## 模板编辑器配置
 
@@ -28,24 +30,22 @@
 | Volume | 1 GB，挂载 `/app/data` |
 | Public Networking | 开启 HTTP；目标端口由 `PORT` 提供 |
 
-将 [.railway/template.env](../.railway/template.env) 的内容复制到服务 Variables 的 Raw Editor。文件内容如下：
+将 [.railway/template.env](../.railway/template.env) 的内容复制到服务 Variables 的 Raw Editor 可得到固定 `PROXY_API_KEY`；不填也能部署。文件内容如下：
 
 ```dotenv
 NODE_ENV=production
 HOST=0.0.0.0
 DATABASE_PATH=/app/data/gateway.db
 MASTER_KEY_FILE=/app/data/gateway.db.master-key
-RAILWAY_RUN_UID=0
 ADMIN_API_KEY=123456
-PROXY_API_KEY=${{secret(64)}}
-MASTER_KEY=${{secret(64, "0123456789abcdef")}}
+PROXY_API_KEY=${{secret(64, "0123456789abcdef")}}
 UPSTREAM_TIMEOUT_MS=120000
 MAX_BODY_BYTES=8388608
 ```
 
-`PORT` 由 Railway 注入，模板中留空。`PROXY_API_KEY` 和 `MASTER_KEY` 分别生成，每次部署模板都会产生独立值；管理员初始账户固定为 `admin / 123456`。Volume 挂载路径必须和 `DATABASE_PATH` 的目录一致。
+`PORT` 由 Railway 注入，模板中留空。部署后无需填写任何变量即可启动：管理员账户固定为 `admin`，初始密码 `123456`。`MASTER_KEY` 留空时服务在 `/app/data` 自动生成密钥文件；`PROXY_API_KEY` 留空时客户端使用控制台创建的访问密钥。Volume 挂载路径必须和 `DATABASE_PATH` 的目录一致。
 
-镜像默认使用 `node` 用户。Railway Volume 初始属主为 root，因此模板设置 `RAILWAY_RUN_UID=0`：入口脚本先修正数据目录属主，再切换到 `node` 运行服务。保留镜像 ENTRYPOINT；不使用绕过入口脚本的自定义命令。
+镜像以 root 启动，入口脚本修正数据目录属主后立即切换到 `node` 运行服务，因此 Railway 以 root 属主挂载的 Volume 无需额外变量即可写入。保留镜像 ENTRYPOINT；不使用绕过入口脚本的自定义命令。
 
 点击 **Create Template** 后得到真实模板链接。把以下按钮中的 `[模板代码]` 替换为该链接中的代码，放到仓库 README：
 
@@ -68,7 +68,7 @@ railway config plan
 railway config apply
 ```
 
-先创建名为 `relay` 的服务，在 Variables 中设置 `ADMIN_API_KEY=123456`，为 `PROXY_API_KEY` 和 `MASTER_KEY` 设置独立随机值，再执行配置；`preserve()` 保留平台值，不生成密钥。IaC 应用后生成公共域名。模板编辑器与 IaC 是两种配置入口，发布模板按前一节逐项核对即可。`.railway/railway.ts` 由 CLI 应用，单独推送文件不会修改 Railway 服务设置。
+先创建名为 `relay` 的服务（变量可全部留空，默认即可启动），再执行配置；IaC 会把变量固定为 `admin / 123456` 与自动生成主密钥。IaC 应用后生成公共域名。模板编辑器与 IaC 是两种配置入口，发布模板按前一节逐项核对即可。`.railway/railway.ts` 由 CLI 应用，单独推送文件不会修改 Railway 服务设置。
 
 当前官方资料已将 `railway.json` / `railway.toml` 标为旧配置方式，因此本项目使用 `.railway/railway.ts`。Railway 在构建时自动识别 Dockerfile；IaC 通过 CLI 应用。
 
@@ -86,11 +86,10 @@ railway config apply
 
 ```sh
 curl -fsS https://[Railway 域名]/healthz
-curl -fsS https://[Railway 域名]/v1/models -H "Authorization: Bearer [PROXY_API_KEY]"
+curl -fsS https://[Railway 域名]/v1/models -H "Authorization: Bearer [控制台创建的客户端密钥]"
 ```
+健康检查应返回 `{"status":"ok"}`。打开 `/admin`，用 `admin / 123456` 登录，添加渠道，勾选模型导入路由，并给控制台创建的访问密钥分配模型权限。重新部署后验证新管理员密码、渠道开关、路由和密钥复制仍有效。
 
-健康检查应返回 `{"status":"ok"}`。打开 `/admin` 登录，添加渠道，勾选模型导入路由，并给控制台创建的访问密钥分配模型权限；`PROXY_API_KEY` 可访问全部启用模型。重新部署后验证新管理员密码、渠道开关、路由和密钥复制仍有效。
-
-本地执行 `npm test` 会分别验证模板生成 `MASTER_KEY` 和卷内自动生成密钥这两种模式，覆盖动态端口、健康检查、管理台静态资源、重启后密码与加密密钥保留。GitHub CI 另执行 Docker 构建、root 属主卷权限修复、降权运行和容器重启检查。
+本地执行 `npm test` 分别验证默认账户、模板主密钥和卷内自动生成密钥，覆盖动态端口、健康检查、管理台静态资源、重启后密码与加密密钥保留。GitHub CI 另以空变量在 root 属主卷上执行 Docker 构建、降权运行、默认登录和容器重启检查。
 
 官方依据：[创建模板](https://docs.railway.com/guides/create)、[Volume](https://docs.railway.com/volumes/reference)、[IaC](https://docs.railway.com/infrastructure-as-code)。

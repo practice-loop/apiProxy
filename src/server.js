@@ -753,7 +753,9 @@ if (!Number.isInteger(config.maxBody) || config.maxBody < 1) throw new Error('MA
 if (!config.adminKey && !adminPassword) console.warn('ADMIN_API_KEY is unset; admin API requests return 503 until configured.');
 if (!config.masterKey) console.warn(`MASTER_KEY is unset; a stable key will be created at ${config.masterKeyFile}. Keep this file with the database across restarts.`);
 else console.warn(`Upstream credentials are encrypted with ${secretBox.source}. Keep MASTER_KEY stable across restarts.`);
-if (!isLoopback && !((adminPassword || Array.from(config.adminKey).length >= 6) && config.proxyKey.length >= 32)) throw new Error('Set ADMIN_API_KEY to at least 6 characters and PROXY_API_KEY to at least 32 characters before binding to a non-loopback host.');
+if (!isLoopback && !config.proxyKey) console.warn('PROXY_API_KEY is unset; clients must use a key created in the admin console at /admin.');
+else if (!isLoopback && config.proxyKey.length < 32) console.warn('PROXY_API_KEY is shorter than 32 characters; use a longer value for public deployments.');
+if (!isLoopback && config.adminKey === '123456') console.warn('Admin login is still using the initial password 123456. Change it in Admin Settings.');
 const server = http.createServer((req, res) => handle(req, res).catch((error) => {
   if (res.headersSent || res.destroyed) { res.destroy(error); return; }
   const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;

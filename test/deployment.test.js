@@ -20,8 +20,8 @@ const railwayDeployment = (keyMode) => async (t) => {
   await new Promise((resolve) => listener.close(resolve));
   const env = {
     ...process.env, HOST: '0.0.0.0', PORT: String(port),
-    ADMIN_API_KEY: keyMode === 'default-admin' ? '' : randomBytes(32).toString('hex'),
-    PROXY_API_KEY: randomBytes(32).toString('hex'),
+    ADMIN_API_KEY: keyMode === 'default-admin' || keyMode === 'one-click' ? '' : randomBytes(32).toString('hex'),
+    PROXY_API_KEY: keyMode === 'one-click' ? '' : randomBytes(32).toString('hex'),
     DATABASE_PATH: join(dir, 'gateway.db'),
     MASTER_KEY_FILE: join(dir, 'gateway.db.master-key'), MASTER_KEY: keyMode === 'template-variable' ? randomBytes(32).toString('hex') : '',
     UPSTREAM_BASE_URL: '', UPSTREAM_API_KEY: '', MODELS: ''
@@ -103,6 +103,6 @@ const railwayDeployment = (keyMode) => async (t) => {
   if (keyMode === 'generated-file') assert.equal(readFileSync(env.MASTER_KEY_FILE, 'utf8'), masterKey);
 };
 
-for (const keyMode of ['generated-file', 'template-variable', 'default-admin']) {
+for (const keyMode of ['generated-file', 'template-variable', 'default-admin', 'one-click']) {
   test(`Railway ${keyMode} deployment preserves passwords, encrypted keys and SQLite across restarts`, railwayDeployment(keyMode));
 }
