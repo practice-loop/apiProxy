@@ -82,6 +82,11 @@ db.exec(`
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
   );
+  CREATE TABLE IF NOT EXISTS app_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS request_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT NOT NULL,
@@ -160,6 +165,9 @@ export const store = {
     }
     return safeUpstream(this.getUpstream(id));
   },
+  setUpstreamEnabled(id, enabled) {
+    return db.prepare('UPDATE upstreams SET enabled=?, updated_at=? WHERE id=?').run(Number(enabled), Date.now(), id).changes > 0;
+  },
   deleteUpstream(id) {
     return db.prepare('DELETE FROM upstreams WHERE id = ?').run(id).changes > 0;
   },
@@ -224,6 +232,23 @@ export const store = {
   },
   deleteRoute(id) {
     return db.prepare('DELETE FROM model_routes WHERE id=?').run(id).changes > 0;
+  },
+  bulkUpdateRoutes(ids, enabled) {
+    if (!ids.length) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    return db.prepare(`UPDATE model_routes SET enabled=?, updated_at=? WHERE id IN (${placeholders})`).run(Number(enabled), Date.now(), ...ids).changes;
+  },
+  bulkDeleteRoutes(ids) {
+    if (!ids.length) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    return db.prepare(`DELETE FROM model_routes WHERE id IN (${placeholders})`).run(...ids).changes;
+  },
+  getSetting(key) {
+    return db.prepare('SELECT setting_value FROM app_settings WHERE setting_key=?').get(key)?.setting_value ?? null;
+  },
+  setSetting(key, value) {
+    db.prepare(`INSERT INTO app_settings(setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`).run(key, value, Date.now());
   },
   listRoutedModels() {
     return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r
@@ -296,6 +321,15 @@ export const store = {
     scheduleFlush();
   },
   flushPending() { flushPending(); },
+  listRequests({ page = 1, pageSize = 20, query = '' } = {}) {
+    flushPending();
+    const where = query ? "WHERE instr(lower(COALESCE(public_model,'') || ' ' || COALESCE(upstream_name,'') || ' ' || request_id || ' ' || status), lower(?)) > 0" : '';
+    const args = query ? [query] : [];
+    const total = db.prepare(`SELECT COUNT(*) AS total FROM request_logs ${where}`).get(...args).total;
+    const data = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at
+      FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, pageSize, (page - 1) * pageSize);
+    return { data, total, page, page_size: pageSize };
+  },
   getOverview() {
     // Flush buffered request logs so the dashboard never lags behind the live traffic it reports.
     flushPending();
@@ -308,9 +342,22 @@ export const store = {
       (SELECT COUNT(*) FROM request_logs WHERE created_at >= ?) AS requests_24h,
       (SELECT COALESCE(SUM(input_tokens),0) FROM request_logs WHERE created_at >= ?) AS input_tokens_24h,
       (SELECT COALESCE(SUM(output_tokens),0) FROM request_logs WHERE created_at >= ?) AS output_tokens_24h`).get(Date.now() - 86400000, Date.now() - 86400000, Date.now() - 86400000);
+    const byStatus = db.prepare(`SELECT CASE WHEN status < 400 THEN 'success' WHEN status < 500 THEN 'client_error' ELSE 'upstream_error' END AS category,
+      COUNT(*) AS requests FROM request_logs WHERE created_at >= ? GROUP BY category`).all(Date.now() - 86400000);
+    const byProvider = db.prepare(`SELECT COALESCE(upstream_name, '未路由') AS name, COUNT(*) AS requests,
+      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens FROM request_logs
+      WHERE created_at >= ? GROUP BY upstream_name ORDER BY requests DESC LIMIT 8`).all(Date.now() - 86400000);
+    const byModel = db.prepare(`SELECT COALESCE(public_model, '未知模型') AS name, COUNT(*) AS requests,
+      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens FROM request_logs
+      WHERE created_at >= ? GROUP BY public_model ORDER BY requests DESC LIMIT 8`).all(Date.now() - 86400000);
+    const latency = db.prepare('SELECT COALESCE(AVG(duration_ms),0) AS average_ms FROM request_logs WHERE created_at >= ?').get(Date.now() - 86400000);
+    const firstHour = Math.floor(Date.now() / 3600000) * 3600000 - 23 * 3600000;
+    const buckets = new Map(db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour, COUNT(*) AS requests,
+      SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors FROM request_logs WHERE created_at >= ? GROUP BY hour`).all(firstHour).map((row) => [row.hour, row]));
+    const hourly = Array.from({ length: 24 }, (_, index) => { const hour = firstHour + index * 3600000; return buckets.get(hour) ?? { hour, requests: 0, errors: 0 }; });
     const recent = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms,
-      input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 12`).all();
-    return { ...counts, recent };
+      input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all();
+    return { ...counts, average_ms: Math.round(latency.average_ms), hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
   }
 };
 

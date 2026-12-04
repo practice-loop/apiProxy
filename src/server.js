@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual, scryptSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,8 @@ import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompleti
 import { store } from './store.js';
 import { createSecretBox, SecretBoxError } from './secrets.js';
 import { buildUpstreamHeaders, PROFILE_NAMES, upstreamTransport } from './fingerprint.js';
-import { normalizePrivacyConfig, redactDeep } from './redact.js';
+import { redactRequest } from './redact.js';
+import { adaptRequest } from './adapt.js';
 import { requestUpstream } from './transport.js';
 import { anthropicRequestToChat, responsesRequestToChat, chatToAnthropicMessage, chatToResponsesObject } from './translate.js';
 import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders } from './stream.js';
@@ -22,6 +23,13 @@ const config = {
   masterKeyFile: resolve(process.env.MASTER_KEY_FILE ?? `${process.env.DATABASE_PATH ?? 'data/gateway.db'}.master-key`),
   timeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS ?? 120000), maxBody: Number(process.env.MAX_BODY_BYTES ?? 8 * 1024 * 1024)
 };
+let adminPassword = store.getSetting('admin_password');
+if (!adminPassword) {
+  const salt = randomBytes(16).toString('hex');
+  adminPassword = JSON.stringify({ salt, hash: scryptSync(config.adminKey || '123456', salt, 32).toString('hex') });
+  store.setSetting('admin_password', adminPassword);
+}
+let verifiedAdminDigest = null;
 const json = (res, status, payload, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(payload)); };
 const errorBody = (message, type, code) => ({ error: { message, type, ...(code ? { code } : {}) } });
 const apiError = (status, message, code) => Object.assign(new Error(message), { status, code });
@@ -59,7 +67,7 @@ function headersFor(route, apiKey, requestId, accept, inbound) {
     apiKey,
     inbound,
     accept,
-    extraHeaders: route.extra_headers ?? null
+    extraHeaders: parseJsonColumn(route.extra_headers)
   });
   return { ...built.headers, 'x-request-id': requestId };
 }
@@ -83,30 +91,9 @@ function endpointFor(route, clientPath = '/responses') {
   if (route.protocol === 'anthropic') return `${base.endsWith('/v1') ? base : `${base}/v1`}/messages`;
   return `${base}${route.protocol === 'openai' ? '/chat/completions' : '/responses'}`;
 }
-function applyPassthrough(payload, input, fields) {
-  // 数据驱动的新上游适配：字段名在管理台配置，不改代码。
-  if (!Array.isArray(fields) || !fields.length || !input || typeof input !== 'object') return payload;
-  for (const field of fields) {
-    if (typeof field !== 'string' || !field) continue;
-    if (input[field] !== undefined) payload[field] = structuredClone(input[field]);
-  }
-  return payload;
-}
 function makeProviderRequest(route, input, clientPath = '/responses') {
-  const protocol = route.protocol ?? 'responses';
-  if (protocol === 'raw') {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UnsupportedFeatureError('request body format');
-    const payload = { ...input };
-    if (typeof payload.model === 'string' && route.upstream_model) payload.model = route.upstream_model;
-    return applyPassthrough(payload, input, route.request_passthrough);
-  }
-  let payload;
-  if (protocol === 'openai') {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string' || !Array.isArray(input.messages)) throw new UnsupportedFeatureError('model and messages[] are required');
-    payload = { ...input, model: route.upstream_model };
-  } else if (protocol === 'anthropic') payload = { ...chatRequestToAnthropic(input), model: route.upstream_model };
-  else payload = { ...chatRequestToResponses(input), model: route.upstream_model };
-  return applyPassthrough(payload, input, route.request_passthrough);
+  const source = clientPath === '/messages' ? 'anthropic' : clientPath === '/chat/completions' ? 'openai' : 'responses';
+  return adaptRequest(route, input, source);
 }
 function cleanUpstreamError(text, status) {
   let parsed; try { parsed = JSON.parse(text); } catch { parsed = null; }
@@ -140,9 +127,30 @@ function parseAllowedModels(value) {
   if (unrouted.length) throw apiError(400, `Models without an enabled route: ${unrouted.join(', ')}`, 'model_not_routed');
   return unique;
 }
+function matchesAdminPassword(password) {
+  if (!adminPassword) return safeEqual(password, config.adminKey) && Boolean(config.adminKey);
+  const digest = hashApiKey(password);
+  if (verifiedAdminDigest && safeEqual(digest, verifiedAdminDigest)) return true;
+  const saved = JSON.parse(adminPassword);
+  if (!safeEqual(scryptSync(password, saved.salt, 32).toString('hex'), saved.hash)) return false;
+  verifiedAdminDigest = digest;
+  return true;
+}
 function requireAdmin(req) {
-  if (!config.adminKey) throw apiError(503, 'ADMIN_API_KEY is not configured', 'admin_unconfigured');
-  if (!bearerMatches(req.headers.authorization, config.adminKey)) throw apiError(401, 'Admin authentication failed', 'admin_authentication_error');
+  if (!adminPassword && !config.adminKey) throw apiError(503, 'ADMIN_API_KEY is not configured', 'admin_unconfigured');
+  if (!matchesAdminPassword(bearerToken(req.headers.authorization))) throw apiError(401, 'Admin authentication failed', 'admin_authentication_error');
+}
+function pageOptions(url) {
+  const page = Number(url.searchParams.get('page') ?? 1);
+  const pageSize = Number(url.searchParams.get('page_size') ?? 20);
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) throw apiError(400, 'page must be positive and page_size must be 1–100', 'invalid_pagination');
+  return { page, pageSize, query: (url.searchParams.get('q') ?? '').trim().slice(0, 160) };
+}
+function listPage(items, url) {
+  if (!url.searchParams.has('page') && !url.searchParams.has('page_size') && !url.searchParams.has('q')) return { data: items };
+  const { page, pageSize, query } = pageOptions(url);
+  const filtered = query ? items.filter((item) => JSON.stringify(item).toLowerCase().includes(query.toLowerCase())) : items;
+  return { data: filtered.slice((page - 1) * pageSize, page * pageSize), total: filtered.length, page, page_size: pageSize };
 }
 function adminError(res, error) {
   const status = error.status ?? (String(error.message).includes('UNIQUE constraint failed') ? 409 : 500);
@@ -207,7 +215,7 @@ function pickRoute(model) {
 function guardPrivacy(payload, route) {
   const privacy = route.privacy_config;
   if (!privacy || privacy.enabled === false) return payload;
-  const outcome = redactDeep(payload, privacy, config.masterKey);
+  const outcome = redactRequest(payload, privacy, config.masterKey);
   if (outcome.blocked.length) throw Object.assign(new Error(`隐私策略拦截出站：命中硬拦截类别 ${[...new Set(outcome.blocked)].join('、')}，内容未发送到上游`), { code: 'privacy_blocked' });
   if (outcome.changes) console.info(`privacy: ${route.upstream_name ?? route.upstream_id} 出站脱敏 ${outcome.changes} 处（${privacy.action ?? 'mask'}）`);
   return outcome.value;
@@ -218,12 +226,12 @@ function chatChunk(id, created, model, delta, reason = null) { return { id, obje
 async function streamOpenAI(upstream, res, model) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  const decoder = new TextDecoder(); let buffer = '';
+  const decoder = new TextDecoder(); let buffer = ''; let usage = null;
   const consume = (chunk) => {
     buffer += chunk; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
-    for (const frame of parsed.frames) { const data = sseFrameData(frame); if (data === '[DONE]') { res.write('data: [DONE]\n\n'); continue; } if (!data) continue; try { const payload = JSON.parse(data); payload.model = model; sendSse(res, payload); } catch { /* ignore malformed upstream frame */ } }
+    for (const frame of parsed.frames) { const data = sseFrameData(frame); if (data === '[DONE]') { res.write('data: [DONE]\n\n'); continue; } if (!data) continue; try { const payload = JSON.parse(data); if (payload.usage) usage = payload.usage; payload.model = model; sendSse(res, payload); } catch { /* ignore malformed upstream frame */ } }
   };
-  try { for await (const chunk of upstream.body) consume(decoder.decode(chunk, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); res.end(); return { status: 200, usage: null }; }
+  try { for await (const chunk of upstream.body) consume(decoder.decode(chunk, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); res.end(); return { status: 200, usage }; }
   catch (error) { if (!res.destroyed) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage: null }; }
 }
 async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
@@ -348,7 +356,21 @@ async function handleCountTokens(req, res, requestId, identity) {
   const text = JSON.stringify(body.messages ?? '') + JSON.stringify(body.system ?? '') + JSON.stringify(body.tools ?? '');
   return json(res, 200, { input_tokens: Math.max(1, Math.ceil(text.length / 3.6)) });
 }
-async function pipeRawResponse(upstream, res, requestId, log, abort) {
+async function pipeRawResponse(upstream, res, requestId, log, abort, usageProtocol = null) {
+  let usage = null; let buffer = ''; const decoder = new TextDecoder();
+  const observeUsage = (chunk, final = false) => {
+    if (!usageProtocol) return;
+    buffer += decoder.decode(chunk, { stream: !final });
+    const parsed = parseSseFrames(buffer); buffer = parsed.rest;
+    if (buffer.length > 1024 * 1024) buffer = '';
+    for (const frame of parsed.frames) {
+      try {
+        const event = JSON.parse(sseFrameData(frame));
+        const counts = event.usage ?? event.message?.usage ?? event.response?.usage;
+        if (counts) usage = { prompt_tokens: counts.input_tokens ?? counts.prompt_tokens ?? usage?.prompt_tokens ?? 0, completion_tokens: counts.output_tokens ?? counts.completion_tokens ?? usage?.completion_tokens ?? 0 };
+      } catch { /* Forward bytes even when a non-JSON event is encountered. */ }
+    }
+  };
   const headers = { 'cache-control': 'no-store', 'x-request-id': requestId };
   const contentType = upstream.headers.get('content-type');
   const contentEncoding = upstream.headers.get('content-encoding');
@@ -358,11 +380,13 @@ async function pipeRawResponse(upstream, res, requestId, log, abort) {
   try {
     if (upstream.body) {
       for await (const chunk of upstream.body) {
+        observeUsage(chunk);
         if (!res.write(chunk)) await once(res, 'drain');
       }
     }
     res.end();
-    log(upstream.status);
+    observeUsage(new Uint8Array(), true);
+    log(upstream.status, usage);
   } catch (error) {
     log(502);
     if (!res.destroyed) res.destroy(error);
@@ -377,16 +401,15 @@ async function handleInbound(req, res, requestId, identity, format) {
   selected = pickRoute(input.model);
   if (!selected) { log(404); return failJson(res, format, 404, `Model '${input.model}' is not configured`, 'invalid_request_error', 'model_not_found'); }
   const protocol = selected.protocol ?? 'responses';
+  const native = protocol === format;
   let chat = input;
-  if (protocol !== 'raw') {
+  if (protocol !== 'raw' && !native) {
     try { chat = format === 'anthropic' ? anthropicRequestToChat(input) : responsesRequestToChat(input); }
     catch (error) { log(400); return failJson(res, format, 400, error.message); }
   }
   let payload;
   try {
-    payload = protocol === 'raw'
-      ? makeProviderRequest(selected, input, format === 'anthropic' ? '/messages' : '/responses')
-      : makeProviderRequest(selected, chat, format === 'anthropic' ? '/messages' : '/responses');
+    payload = makeProviderRequest(selected, input, format === 'anthropic' ? '/messages' : '/responses');
   } catch (error) { log(400); return failJson(res, format, 400, error.message); }
   try { payload = guardPrivacy(payload, selected); } catch (error) { log(400); return failJson(res, format, 400, error.message, 'privacy_error', 'privacy_blocked'); }
   let key;
@@ -399,6 +422,16 @@ async function handleInbound(req, res, requestId, identity, format) {
   try { upstream = await requestUpstream(endpointFor(selected, format === 'anthropic' ? '/messages' : '/responses'), { method: 'POST', headers: outbound, body: JSON.stringify(payload), signal: abort.signal, tls: transport.tls, h2: transport.h2 }); }
   catch (error) { abort.cleanup(); if (res.destroyed) { log(499); return; } log(502); return failJson(res, format, 502, 'Could not reach upstream API endpoint', 'upstream_error', error.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_unavailable'); }
   if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
+  if (native && upstream.ok) {
+    if (streaming) return await pipeRawResponse(upstream, res, requestId, log, abort, protocol);
+    try {
+      const response = await upstream.json();
+      response.model = input.model;
+      log(200, { prompt_tokens: response.usage?.input_tokens ?? 0, completion_tokens: response.usage?.output_tokens ?? 0 });
+      return json(res, 200, response);
+    } catch { log(502); return failJson(res, format, 502, 'Upstream returned invalid JSON', 'upstream_error'); }
+    finally { abort.cleanup(); }
+  }
   if (!upstream.ok) {
     abort.cleanup(); const status = upstream.status; const body = cleanUpstreamError(await upstream.text(), status); log(status);
     const out = format === 'anthropic' ? anthropicFailBody(body?.error?.message ?? 'Upstream error', body?.error?.type ?? 'upstream_error') : body;
@@ -467,7 +500,7 @@ function parseUpstreamInput(body, existing = null) {
   const autoRoute = body.auto_route === undefined ? (existing ? Boolean(existing.auto_route ?? 1) : true) : parseEnabled(body.auto_route);
   const fingerprint = body.fingerprint === undefined ? (existing?.fingerprint ?? 'auto') : String(body.fingerprint).trim().toLowerCase();
   if (!PROFILE_NAMES.includes(fingerprint)) throw apiError(400, `fingerprint must be one of: ${PROFILE_NAMES.join(', ')}`, 'invalid_fingerprint');
-  let extraHeaders = existing?.extra_headers ?? null;
+  let extraHeaders = parseJsonColumn(existing?.extra_headers);
   if (body.extra_headers !== undefined) {
     if (body.extra_headers === null || body.extra_headers === '') extraHeaders = null;
     else if (typeof body.extra_headers === 'object' && !Array.isArray(body.extra_headers)) {
@@ -476,27 +509,11 @@ function parseUpstreamInput(body, existing = null) {
       extraHeaders = Object.fromEntries(entries.map(([headerName, headerValue]) => [String(headerName).trim().toLowerCase(), String(headerValue)]));
     } else throw apiError(400, 'extra_headers must be a JSON object of header name to value', 'invalid_headers');
   }
-  let requestPassthrough = parseJsonColumn(existing?.request_passthrough);
-  let privacyConfig = parseJsonColumn(existing?.privacy_config);
-  if (body.privacy_config !== undefined) {
-    if (body.privacy_config === null || body.privacy_config === '') privacyConfig = null;
-    else {
-      const normalized = normalizePrivacyConfig(body.privacy_config);
-      if (normalized.error) throw apiError(400, normalized.error, 'invalid_privacy_config');
-      privacyConfig = normalized.value;
-    }
-  }
-  if (body.request_passthrough !== undefined) {
-    if (body.request_passthrough === null || body.request_passthrough === '') requestPassthrough = null;
-    else {
-      const list = Array.isArray(body.request_passthrough) ? body.request_passthrough : String(body.request_passthrough).split(',');
-      const fields = [...new Set(list.map((field) => String(field).trim()).filter(Boolean))];
-      if (fields.length > 40) throw apiError(400, 'request_passthrough accepts at most 40 fields', 'invalid_field');
-      for (const field of fields) if (!/^[a-zA-Z0-9_.]{1,64}$/.test(field)) throw apiError(400, `invalid passthrough field '${field}'`, 'invalid_field');
-      requestPassthrough = fields;
-    }
-  }
-  return { name, baseUrl, protocol, encryptedKey: key ? secretBox.encrypt(key) : null, enabled: parseEnabled(body.enabled, existing ? Boolean(existing.enabled) : true), autoRoute, fingerprint, extraHeaders, requestPassthrough, privacyConfig };
+  const privacyEnabled = body.privacy_enabled === undefined
+    ? (existing ? (existing.privacy_config ? parseJsonColumn(existing.privacy_config)?.enabled !== false : false) : true)
+    : parseEnabled(body.privacy_enabled);
+  const privacyConfig = { enabled: privacyEnabled, action: 'mask', builtin: true };
+  return { name, baseUrl, protocol, encryptedKey: key ? secretBox.encrypt(key) : null, enabled: parseEnabled(body.enabled, existing ? Boolean(existing.enabled) : true), autoRoute, fingerprint, extraHeaders, requestPassthrough: null, privacyConfig };
 }
 function parseRouteInput(body) {
   body = requireObject(body);
@@ -576,14 +593,46 @@ function importModels(upstreamId, modelIds, { weight = 1, prefix = '' } = {}) {
 }
 async function handleAdminApi(req, res, url) {
   try {
-    requireAdmin(req); const path = url.pathname.replace(/^\/admin\/api/, '') || '/';
+    const path = url.pathname.replace(/^\/admin\/api/, '') || '/';
+    if (path === '/login' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 4096));
+      if (body.username !== 'admin' || typeof body.password !== 'string' || body.password.length > 256 || !matchesAdminPassword(body.password)) throw apiError(401, '用户名或密码错误', 'admin_authentication_error');
+      return json(res, 200, { username: 'admin', authenticated: true });
+    }
+    requireAdmin(req);
+    if (path === '/settings/admin-password' && req.method === 'PUT') {
+      const body = requireObject(await readBody(req, 4096));
+      if (typeof body.current_password !== 'string' || !matchesAdminPassword(body.current_password)) throw apiError(400, 'Current password is incorrect', 'incorrect_password');
+      if (typeof body.new_password !== 'string' || Array.from(body.new_password).length < 6 || body.new_password.length > 256 || /[\u0000-\u0020\u007f]/.test(body.new_password)) throw apiError(400, 'Password must contain 6–256 non-whitespace characters', 'invalid_password');
+      const salt = randomBytes(16).toString('hex');
+      const saved = JSON.stringify({ salt, hash: scryptSync(body.new_password, salt, 32).toString('hex') });
+      store.setSetting('admin_password', saved);
+      adminPassword = saved; verifiedAdminDigest = hashApiKey(body.new_password);
+      return json(res, 200, { updated: true });
+    }
+    if (path === '/requests' && req.method === 'GET') return json(res, 200, store.listRequests(pageOptions(url)));
+    if (path === '/routes/bulk' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 65536));
+      if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string' || !/^[\w-]{1,120}$/.test(id))) throw apiError(400, 'ids must contain 1–500 route IDs', 'invalid_ids');
+      if (!['enable', 'disable', 'delete'].includes(body.action)) throw apiError(400, 'action must be enable, disable or delete', 'invalid_action');
+      const ids = [...new Set(body.ids)];
+      const changed = body.action === 'delete' ? store.bulkDeleteRoutes(ids) : store.bulkUpdateRoutes(ids, body.action === 'enable');
+      return json(res, 200, { changed });
+    }
     if (req.method === 'GET' && path === '/overview') return json(res, 200, store.getOverview());
-    if (path === '/upstreams' && req.method === 'GET') return json(res, 200, { data: store.listUpstreams() });
+    if (path === '/upstreams' && req.method === 'GET') return json(res, 200, listPage(store.listUpstreams(), url));
     if (path === '/upstreams' && req.method === 'POST') {
       const upstream = store.createUpstream({ id: randomUUID(), ...parseUpstreamInput(await readBody(req, 65536)) });
       const stored = store.getUpstream(upstream.id);
       discoverAndStore(stored).catch((error) => console.warn(`model discovery for ${stored.name} failed: ${error.message}`));
       return json(res, 201, upstream);
+    }
+    const upEnabled = path.match(/^\/upstreams\/([\w-]+)\/enabled$/);
+    if (upEnabled && req.method === 'PATCH') {
+      const body = requireObject(await readBody(req, 4096));
+      const enabled = parseEnabled(body.enabled);
+      if (!store.setUpstreamEnabled(upEnabled[1], enabled)) throw apiError(404, 'Upstream not found', 'upstream_not_found');
+      return json(res, 200, { enabled });
     }
     const up = path.match(/^\/upstreams\/([\w-]+)$/);
     if (up && req.method === 'PUT') {
@@ -622,12 +671,12 @@ async function handleAdminApi(req, res, url) {
       if (prefix && prefix.length > 40) throw apiError(400, 'prefix must be at most 40 characters', 'invalid_field');
       return json(res, 200, importModels(upstream.id, modelIds, { weight, prefix }));
     }
-    if (path === '/routes' && req.method === 'GET') return json(res, 200, { data: store.listRoutes() });
+    if (path === '/routes' && req.method === 'GET') return json(res, 200, listPage(store.listRoutes(), url));
     if (path === '/routes' && req.method === 'POST') { const data = parseRouteInput(await readBody(req, 65536)); if (!store.getUpstream(data.upstreamId)) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 201, store.createRoute({ id: randomUUID(), ...data })); }
     const route = path.match(/^\/routes\/([\w-]+)$/);
     if (route && req.method === 'PUT') { if (!store.getRoute(route[1])) throw apiError(404, 'Route not found', 'route_not_found'); const data = parseRouteInput(await readBody(req, 65536)); if (!store.getUpstream(data.upstreamId)) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 200, store.updateRoute(route[1], data)); }
     if (route && req.method === 'DELETE') { if (!store.deleteRoute(route[1])) throw apiError(404, 'Route not found', 'route_not_found'); return json(res, 200, { deleted: true }); }
-    if (path === '/keys' && req.method === 'GET') return json(res, 200, { data: store.listApiKeys() });
+    if (path === '/keys' && req.method === 'GET') return json(res, 200, listPage(store.listApiKeys(), url));
     if (path === '/keys' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
       if (!allowedModels?.length) throw apiError(400, 'At least one enabled routed model must be selected', 'models_required');
@@ -701,10 +750,10 @@ async function handle(req, res) {
 if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('PORT must be an integer from 1 to 65535');
 if (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0) throw new Error('UPSTREAM_TIMEOUT_MS must be positive');
 if (!Number.isInteger(config.maxBody) || config.maxBody < 1) throw new Error('MAX_BODY_BYTES must be a positive integer');
-if (!config.adminKey) console.warn('ADMIN_API_KEY is unset; admin API requests return 503 until configured.');
+if (!config.adminKey && !adminPassword) console.warn('ADMIN_API_KEY is unset; admin API requests return 503 until configured.');
 if (!config.masterKey) console.warn(`MASTER_KEY is unset; a stable key will be created at ${config.masterKeyFile}. Keep this file with the database across restarts.`);
 else console.warn(`Upstream credentials are encrypted with ${secretBox.source}. Keep MASTER_KEY stable across restarts.`);
-if (!isLoopback && !(config.adminKey.length >= 32 && config.proxyKey.length >= 32)) throw new Error('Set unique ADMIN_API_KEY and PROXY_API_KEY values of at least 32 characters before binding to a non-loopback host.');
+if (!isLoopback && !((adminPassword || Array.from(config.adminKey).length >= 6) && config.proxyKey.length >= 32)) throw new Error('Set ADMIN_API_KEY to at least 6 characters and PROXY_API_KEY to at least 32 characters before binding to a non-loopback host.');
 const server = http.createServer((req, res) => handle(req, res).catch((error) => {
   if (res.headersSent || res.destroyed) { res.destroy(error); return; }
   const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;

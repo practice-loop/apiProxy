@@ -20,6 +20,8 @@
         <button class="nav-item" data-page="upstreams"><span class="nav-icon">⇄</span><span>上游渠道</span><span class="nav-count" id="nav-upstreams">0</span></button>
         <button class="nav-item" data-page="routes"><span class="nav-icon">⌘</span><span>模型路由</span><span class="nav-count" id="nav-routes">0</span></button>
         <button class="nav-item" data-page="keys"><span class="nav-icon">⌑</span><span>访问密钥</span><span class="nav-count" id="nav-keys">0</span></button>
+        <button class="nav-item" data-page="requests"><span class="nav-icon">↗</span><span>请求记录</span></button>
+        <button class="nav-item" data-page="settings"><span class="nav-icon">⚙</span><span>管理设置</span></button>
       </nav>
       <div class="sidebar-bottom">
         <div class="system-card"><span class="live-dot"></span><div><strong>网关运行中</strong><small>本地控制面板</small></div></div>
@@ -36,7 +38,7 @@
       </header>
 
       <div class="content" id="content" aria-live="polite"></div>
-      <footer class="page-footer"><span>Relay API Gateway</span><span>密钥只在创建时展示一次</span></footer>
+      <footer class="page-footer"><span>Relay API Gateway</span><span>密钥加密保存，管理员设置在本机持久化</span></footer>
     </main>
   </div>
 
@@ -53,12 +55,14 @@
       <div class="brand-mark auth-mark"><svg viewBox="0 0 24 24"><path d="M5 7h9a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h11M15 4l3 3-3 3M9 10l-3 3 3 3"/></svg></div>
       <div class="eyebrow">RELAY CONTROL PLANE</div>
       <h1>管理控制台</h1>
-      <p>输入管理员密钥以管理上游、路由和客户端访问密钥。</p>
-      <label class="field-label" for="admin-token">管理员 API Key</label>
-      <input id="admin-token" type="password" autocomplete="current-password" placeholder="ADMIN_API_KEY" required>
+      <p>登录后管理上游渠道、模型路由和客户端访问密钥。</p>
+      <label class="field-label" for="admin-username">管理员账户</label>
+      <input id="admin-username" name="username" type="text" autocomplete="username" value="admin" required>
+      <label class="field-label" for="admin-token">密码</label>
+      <input id="admin-token" name="password" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
       <div class="form-error" id="auth-error"></div>
       <button class="button button-primary button-wide" type="submit">解锁控制台 <span>→</span></button>
-      <small>密钥保存在当前浏览器会话，不会写入网关日志。</small>
+      <small>初始账户 admin，密码 123456。可在“管理设置”修改密码。</small>
     </form>
   </div>
 

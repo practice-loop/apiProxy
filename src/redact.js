@@ -3,6 +3,39 @@
 import { createHmac } from 'node:crypto';
 
 export const PRIVACY_ACTIONS = ['mask', 'hash', 'redact'];
+
+// Only user-authored content is scrubbed. Protocol identifiers, schemas, signed
+// thinking blocks and media sources must remain byte-stable.
+export function redactRequest(payload, config = { enabled: true, action: 'mask', builtin: true }, masterKey = 'relay-privacy') {
+  let changes = 0;
+  const scrub = (value) => {
+    const result = redactDeep(value, config, masterKey);
+    changes += result.changes;
+    return result.value;
+  };
+  const walk = (node, content = false) => {
+    if (typeof node === 'string') {
+      try {
+        const parsed = JSON.parse(node);
+        if (content && parsed && typeof parsed === 'object') return JSON.stringify(scrub(parsed));
+      } catch { /* Plain text content. */ }
+      return content ? scrub(node) : node;
+    }
+    if (Array.isArray(node)) return node.map((item) => walk(item, content));
+    if (!node || typeof node !== 'object') return node;
+    if (['thinking', 'redacted_thinking', 'reasoning', 'image', 'input_image', 'image_url', 'input_audio', 'file', 'input_file'].includes(node.type)) return structuredClone(node);
+    const copy = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (['signature', 'encrypted_content', 'parameters', 'input_schema', 'schema', 'response_format', 'output_config', 'source', 'image_url', 'tools'].includes(key)) copy[key] = structuredClone(value);
+      else if (['arguments', 'output'].includes(key) && typeof value === 'string') copy[key] = walk(value, true);
+      else if (key === 'input' && node.type === 'tool_use') copy[key] = scrub(value);
+      else if (['text', 'content', 'system', 'instructions', 'input', 'output', 'messages', 'metadata'].includes(key)) copy[key] = walk(value, true);
+      else copy[key] = walk(value, content && key !== 'type' && key !== 'role' && key !== 'id' && key !== 'name' && key !== 'call_id' && key !== 'tool_use_id' && key !== 'model');
+    }
+    return copy;
+  };
+  return { value: walk(payload), changes, blocked: [] };
+}
 export const PRIVACY_RULE_IDS = ['private_key', 'api_key', 'jwt', 'id_card', 'phone', 'email', 'bank_card', 'ipv4', 'password_field'];
 
 const BUILTIN_RULES = [

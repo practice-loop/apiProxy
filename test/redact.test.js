@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizePrivacyConfig, redactDeep } from '../src/redact.js';
+import { normalizePrivacyConfig, redactDeep, redactRequest } from '../src/redact.js';
 
 const MASK = { enabled: true, action: 'mask', builtin: true, patterns: [], literals: [], block_classes: [], allowlist: [] };
 
@@ -91,6 +91,18 @@ test('password-field rule masks structured object values by key', () => {
   assert.equal(out.value.nested.access_token, '****');
   assert.equal(out.value.normal, 'keep');
   assert.ok(out.changes >= 2);
+});
+
+test('adaptive redaction changes user text but leaves thinking signatures and tool schemas intact', () => {
+  const payload = { model: 'claude', messages: [{ role: 'assistant', content: [
+    { type: 'thinking', thinking: 'phone 13812345678', signature: 'sig13812345678' },
+    { type: 'text', text: 'phone 13812345678' }
+  ] }], tools: [{ name: 'lookup', input_schema: { description: 'contact 13812345678' } }] };
+  const out = redactRequest(payload, MASK);
+  assert.equal(out.value.messages[0].content[0].thinking, 'phone 13812345678');
+  assert.equal(out.value.messages[0].content[0].signature, 'sig13812345678');
+  assert.equal(out.value.messages[0].content[1].text, 'phone 138****5678');
+  assert.equal(out.value.tools[0].input_schema.description, 'contact 13812345678');
 });
 
 test('privacy booleans parse strictly and reject stringified unknown values', () => {

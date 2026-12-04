@@ -9,9 +9,9 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 - 构建：仓库根目录 `Dockerfile`，Node.js 24。
 - 网络：`HOST=0.0.0.0`，监听 Railway 注入的 `PORT`，健康检查 `/healthz`。
 - 数据：Volume 挂载 `/app/data`，`DATABASE_PATH=/app/data/gateway.db`，单副本。
-- 变量：独立生成 `ADMIN_API_KEY`、`PROXY_API_KEY`、`MASTER_KEY`；`RAILWAY_RUN_UID=0` 让入口脚本修正卷权限后切换到 `node` 用户。
+- 变量：初始管理员账户 `admin / 123456`；模板独立生成 `PROXY_API_KEY`、`MASTER_KEY`；`RAILWAY_RUN_UID=0` 让入口脚本修正卷权限后切换到 `node` 用户。
 
-完整的 GitHub 部署、模板变量、模板分享按钮与更新步骤见 [Railway 部署指南](docs/railway.md)。基础设施定义位于 [.railway/railway.ts](.railway/railway.ts)，开发工具依赖与网关运行时分开。
+完整的 GitHub 部署、模板变量、模板分享按钮与更新步骤见 [Railway 部署指南](docs/railway.md)。[模板变量清单](.railway/template.env) 可直接粘贴到 Railway 模板编辑器；[基础设施定义](.railway/railway.ts) 已绑定 `practice-loop/apiProxy` 的 `main` 分支，开发工具依赖与网关运行时分开。模板需在 Railway 保存后生成真实一键部署链接。
 
 ## 快速启动
 
@@ -19,14 +19,14 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 cp .env.example .env
 ```
 
-设置 `ADMIN_API_KEY`、`PROXY_API_KEY`，启动：
+初始管理员账户为 `admin`，密码为 `123456`。配置 `PROXY_API_KEY`，启动：
 
 ```sh
 npm test
 npm start
 ```
 
-打开 `http://127.0.0.1:8787/admin`，输入管理员密钥，在“上游渠道”创建渠道。默认自动发现模型并开启自动路由，无需逐条添加模型映射；需要别名或固定权重时再配置“模型路由”。在“访问密钥”生成客户端 API key，或使用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
+打开 `http://127.0.0.1:8787/admin`，使用 `admin / 123456` 登录，在“上游渠道”创建渠道。默认自动发现模型并开启自动路由；需要别名或固定权重时配置“模型路由”。在“访问密钥”生成客户端 API key 并分配模型权限，或使用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
 
 上游凭据加密密钥 `MASTER_KEY` 可以是**任意非空字符串**（1 个字符也行，例如 `314452`）：64 位十六进制按原始 AES-256 密钥使用，其他长度走 scrypt 派生出 256 位密钥，两者都加密为 AES-256-GCM。留空时首次使用会自动生成并保存到 `${DATABASE_PATH}.master-key`（默认 `data/gateway.db.master-key`）。首尾空白和成对引号会被去掉。数据库、此密钥文件及 SQLite WAL 应一同纳入受控持久化备份；更换 `MASTER_KEY` 后旧凭据将无法解密，控制台重新保存一次上游 API key 即可。Docker Compose 的 `gateway-data` volume 保存数据库与密钥文件。
 
@@ -52,15 +52,17 @@ taskkill /PID <pid> /F
 
 ## 控制台
 
-- **总览**：渠道、模型路由、客户端密钥、近 24 小时请求/token 数和最近请求。
+- **总览**：24 小时逐小时趋势、成功率、平均耗时、状态分类、渠道/模型排行、输入/输出 token 和分页请求日志。
 - **上游渠道**：选择协议、base URL、API key 和启用状态；key 使用 AES-256-GCM 加密保存，管理界面不回显。
 - **客户端指纹伪装**：每渠道可选 Codex / Claude Code / Cursor / Cline / pi 等 19 种档位，或透传当前客户端；同步伪装 TLS 与 HTTP/2 握手特征。
 - **自动路由（默认开启）**：客户端请求的模型名未配置路由时，直接透传到开启了自动路由的渠道，模型名原样作为上游模型 ID，无需任何逐条配置。
 - **模型自动发现**：保存渠道后自动请求上游 `/models`（Anthropic 走 `/v1/models`）并缓存，`/v1/models` 直接列出这些模型，客户端立刻可见可调。
 - **一键导入（可选）**：需要改别名或固定权重时才用“导入全部”批量生成显式路由；上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
-- **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重和启用状态。
-- **访问密钥**：创建仅显示一次的 `gw_...` key，可指定模型 ACL，即时吊销。
+- **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
+- **访问密钥**：创建 `gw_...` key，可指定模型 ACL、重复复制和即时吊销；列表支持分页与搜索。
 - **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥。
+- **管理设置**：修改至少 6 位的管理员密码，随机盐和 scrypt 哈希存入 SQLite，重启后保留。
+- **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
 
 ## 客户端指纹伪装（绕过上游客户端白名单）
 
@@ -146,8 +148,8 @@ claude-model   Provider C  claude-sonnet      1
 
 ## 鉴权与本地数据
 
-- `ADMIN_API_KEY` 保护管理 API；`PROXY_API_KEY` 是可选的全模型客户端 bootstrap key。
-- 控制台 key 使用随机 256 位 secret；数据库仅存 SHA-256 摘要，创建后展示一次。
+- 管理员账户为 `admin`，初始密码为 `123456`。首次启动可通过 `ADMIN_API_KEY` 覆盖初始密码；密码以独立随机盐和 scrypt 哈希存入 SQLite，之后启动沿用数据库中的密码。`PROXY_API_KEY` 是可选的全模型客户端 bootstrap key。
+- 控制台 key 使用随机 256 位 secret；数据库存 SHA-256 摘要用于认证，并保留 AES-256-GCM 加密副本供管理员重复复制。
 - 上游 API key 使用 AES-256-GCM 加密；不写入浏览器、不出现在 API 回包和请求日志。
 - `MASTER_KEY` 可以为任意非空字符串；64 hex 视为原始密钥，其余用 scrypt（salt `relay-master-key-v1`）派生。也能从 `MASTER_KEY_FILE` 或默认数据库旁密钥文件读取；该文件同样需随数据库长期保存。
 - SQLite 默认路径 `./data/gateway.db`。本地数据目录仅允许服务账户读写；密钥文件按权限 0600 创建。
@@ -158,7 +160,7 @@ claude-model   Provider C  claude-sonnet      1
 | 变量 | 用途 | 默认值 |
 |---|---|---|
 | `HOST` / `PORT` | 监听地址/端口 | `127.0.0.1` / `8787` |
-| `ADMIN_API_KEY` | 管理控制面 key | 空时管理 API 返回 503 |
+| `ADMIN_API_KEY` | 首次初始化的管理员密码；已有数据库密码优先 | `123456`，账户 `admin` |
 | `PROXY_API_KEY` | 可选静态客户端 key | 空 |
 | `MASTER_KEY` | 上游 key 加密主密钥，任意非空字符串或 64 hex | 首次使用自动生成密钥文件 |
 | 渠道 `fingerprint` | 客户端指纹档位 | `auto` |
@@ -173,7 +175,7 @@ claude-model   Provider C  claude-sonnet      1
 
 ```sh
 cp .env.example .env
-# 设置独立 ADMIN_API_KEY 与 PROXY_API_KEY；MASTER_KEY 可留空后自动生成
+# 初始账户 admin / 123456；配置 PROXY_API_KEY，MASTER_KEY 可留空后自动生成
 docker compose up --build -d
 docker compose logs -f gateway
 ```
@@ -186,7 +188,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；自动模型列表与自动路由保持一致。
 - HTTP/2 失败不重放推理请求；模型发现事务化并合并同渠道并发任务。
-- 验证：`npm test`，53 项通过（含 Railway 启动与重启持久化回归）。
+- 验证：`npm test`（含 Railway 动态端口、模板密钥、密码修改和重启持久化回归）。
 
 ## 项目结构
 
