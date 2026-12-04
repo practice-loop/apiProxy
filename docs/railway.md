@@ -1,63 +1,98 @@
-# Railway 模板部署
+# Railway 部署
 
-项目包含 Docker 构建入口、动态端口健康检查、SQLite 持久化配置和 `.railway/railway.ts` 基础设施定义。运行时仍为 Node.js 24，无第三方 npm 运行时依赖。
+项目包含 Docker 构建入口、动态端口健康检查、SQLite 持久化和 `.railway/railway.ts` 基础设施定义，运行时为 Node.js 24，无第三方 npm 运行时依赖。
 
-## 一键部署
+部署分两条路径：
 
-直接用仓库地址部署，不需要预填任何变量：
+- **模板部署（真正的一键）**：点一次部署按钮，Railway 自动创建服务、挂载持久化卷、开启公网并生成域名。这是唯一能做到「不手动配置」的路径。
+- **GitHub 仓库直部署**：Railway 的 GitHub 流程不会读取仓库里的基础设施文件，卷和域名要在面板上点三次。适合已经在 Railway 里手动建好服务的情况。
 
-1. 在 Railway 创建项目，选择 **Deploy from GitHub repo**，仓库 `https://github.com/practice-loop/apiProxy`，分支 `main`。Railway 检测到 `Dockerfile` 后使用 Docker 构建。
-2. 给服务挂载 Volume，路径 `/app/data`，1 GB；服务保持 **1 个副本**。
-3. 设置 Healthcheck Path `/healthz`，超时 60 秒；重启策略 **On Failure**，最多 3 次。启动命令留空，使用镜像 ENTRYPOINT / CMD。
-4. 在 Networking 选择 **Generate Domain**。监听端口取 Railway 注入的 `PORT`。
-5. 打开 `https://[Railway 域名]/admin`，用账户 `admin`、密码 `123456` 登录，添加上游渠道并创建访问密钥。
+## 一键部署（模板）
 
-客户端 Base URL 为 `https://[Railway 域名]/v1`。变量全部可选：`MASTER_KEY` 留空时自动在 `/app/data` 生成；`PROXY_API_KEY` 留空时只使用控制台创建的密钥；`ADMIN_API_KEY` 仅用于覆盖首次初始化的密码。
+### 维护者：创建模板（一次性）
 
-## 模板编辑器配置
+1. 打开 <https://railway.com/workspace/templates>，点 **New Template**。
+2. 点 **Add New**，选择 **GitHub Repo**，仓库填 `practice-loop/apiProxy`，分支 `main`。Railway 检测到根目录 `Dockerfile` 后使用 Docker 构建。
+3. 打开服务 **Settings**，按下表设置：
 
-在 [Railway Templates](https://railway.com/workspace/templates) 中点 **New Template**，添加 GitHub 服务，名称设为 `relay`，源仓库填 `https://github.com/practice-loop/apiProxy`，分支为 `main`。配置以下设置并保存进模板，之后使用分享链接部署时即可一次创建服务与持久化卷：
+   | 设置 | 值 |
+   |---|---|
+   | Builder | Dockerfile（自动检测，路径 `Dockerfile`） |
+   | Start Command | 留空，使用镜像 ENTRYPOINT / CMD |
+   | Healthcheck Path | `/healthz` |
+   | Healthcheck Timeout | `60` |
+   | Restart Policy | On Failure，最多 3 次 |
+   | Replicas | `1`（SQLite 与卷只支持单副本） |
+   | Public Networking | 开启 **HTTP**，目标端口使用 Railway 注入的 `PORT` |
 
-| 设置 | 模板值 |
-|---|---|
-| Source | `practice-loop/apiProxy`，`main` |
-| Root Directory | 仓库根目录 |
-| Builder | Dockerfile，路径 `Dockerfile` |
-| Start Command | 留空，使用镜像 ENTRYPOINT / CMD |
-| Healthcheck | `/healthz`，60 秒 |
-| Restart Policy | On Failure，3 次 |
-| Replicas | 1 |
-| Volume | 1 GB，挂载 `/app/data` |
-| Public Networking | 开启 HTTP；目标端口由 `PORT` 提供 |
+4. 右键服务，选择 **Attach Volume**，挂载路径 `/app/data`，容量 `512` MB。Free / Trial 计划的卷上限是 0.5 GB，512 MB 在所有计划都能创建。
+5. 打开 **Variables**，只需要一个可选变量：
 
-将 [.railway/template.env](../.railway/template.env) 的内容复制到服务 Variables 的 Raw Editor 可得到固定 `PROXY_API_KEY`；不填也能部署。文件内容如下：
+   ```
+   ADMIN_API_KEY=123456
+   ```
 
-```dotenv
-NODE_ENV=production
-HOST=0.0.0.0
-DATABASE_PATH=/app/data/gateway.db
-MASTER_KEY_FILE=/app/data/gateway.db.master-key
-ADMIN_API_KEY=123456
-PROXY_API_KEY=${{secret(64, "0123456789abcdef")}}
-UPSTREAM_TIMEOUT_MS=120000
-MAX_BODY_BYTES=8388608
-```
+   它是**首次初始化**的管理员密码，之后以 SQLite 中的哈希为准。留空时默认值同样是 `123456`。不要填 `HOST`、`PORT`、`DATABASE_PATH`、`MASTER_KEY_FILE`，镜像已经内置这些默认值。
+6. 点 **Create Template**，复制模板链接，把下面按钮里的 `[模板代码]` 替换成链接末尾的代码，放进 README：
 
-`PORT` 由 Railway 注入，模板中留空。部署后无需填写任何变量即可启动：管理员账户固定为 `admin`，初始密码 `123456`。`MASTER_KEY` 留空时服务在 `/app/data` 自动生成密钥文件；`PROXY_API_KEY` 留空时客户端使用控制台创建的访问密钥。Volume 挂载路径必须和 `DATABASE_PATH` 的目录一致。
+   ```markdown
+   [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/[模板代码])
+   ```
 
-镜像以 root 启动，入口脚本修正数据目录属主后立即切换到 `node` 运行服务，因此 Railway 以 root 属主挂载的 Volume 无需额外变量即可写入。保留镜像 ENTRYPOINT；不使用绕过入口脚本的自定义命令。
+### 使用者：部署
 
-点击 **Create Template** 后得到真实模板链接。把以下按钮中的 `[模板代码]` 替换为该链接中的代码，放到仓库 README：
+1. 点 README 里的 **Deploy on Railway** 按钮，或打开 `https://railway.com/deploy/[模板代码]`。
+2. 点 **Deploy**。模板会自动创建服务、卷、公网域名和 `/healthz` 健康检查。
+3. 等待状态变为 **Active**，打开 `https://[Railway 域名]/admin`，用 `admin / 123456` 登录。
+4. 在「上游渠道」添加上游，在「访问密钥」创建客户端 key；客户端 Base URL 填 `https://[Railway 域名]/v1`。
 
-```markdown
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/[模板代码])
-```
+全程不需要在 Variables 里填密钥，不需要手动挂卷，也不需要点 Generate Domain。首次启动时 `MASTER_KEY` 留空，服务会在 `/app/data/gateway.db.master-key` 自动生成并持久化。
 
-项目文件本身不会注册 Railway 市场模板；分享链接在 Railway 创建模板后生成。
+## GitHub 仓库直部署
+
+没有模板链接时，在 Railway 里选择 **Deploy from GitHub repo**，仓库 `https://github.com/practice-loop/apiProxy`、分支 `main`。Railway 用根目录 `Dockerfile` 构建后，还差三个平台操作：
+
+1. 服务 **Settings → Volumes**：挂载卷到 `/app/data`，512 MB。
+2. 服务 **Settings → Healthcheck Path**：填 `/healthz`，超时 60 秒；重启策略 On Failure、3 次。
+3. 服务 **Settings → Networking → Public Networking**：点 **Generate Domain**。
+
+这三步是 Railway 平台行为，仓库里的 `Dockerfile`、`.railway/` 和文档都无法代替。做完后同样用 `admin / 123456` 登录。
+
+## 变量
+
+所有变量都可选：
+
+| 变量 | 用途 | 默认值 |
+|---|---|---|
+| `ADMIN_API_KEY` | 首次初始化的管理员密码 | `123456`，账户 `admin` |
+| `PROXY_API_KEY` | 可选静态客户端 key，全模型可用 | 空，客户端使用控制台创建的 key |
+| `MASTER_KEY` | 上游凭据加密主密钥，任意非空字符串或 64 hex | 留空时在卷内自动生成 |
+| `MASTER_KEY_FILE` | 主密钥文件路径 | `/app/data/gateway.db.master-key`（镜像 ENV） |
+| `DATABASE_PATH` | SQLite 文件路径 | `/app/data/gateway.db`（镜像 ENV） |
+| `HOST` / `PORT` | 监听地址/端口 | `0.0.0.0` / Railway 注入的 `PORT` |
+| `UPSTREAM_TIMEOUT_MS` | 上游超时 | `120000` |
+| `MAX_BODY_BYTES` | 请求体上限 | `8388608` |
+
+管理员密码在首次启动时用随机盐 + scrypt 哈希写入 SQLite；在「管理设置」改成至少 6 位的新密码后，重启、重新部署和修改 `ADMIN_API_KEY` 都不会覆盖新密码。
+
+## 卷权限
+
+Railway 挂载的卷初始属主是 root，而服务应以非 root 运行。镜像因此以 root 启动，入口脚本 `/app/scripts/docker-entrypoint.sh` 先确认 `node` 用户能写数据目录，必要时执行 `chown`，然后 `su-exec node:node` 降权运行 Node 进程。整个过程不需要设置 `RAILWAY_RUN_UID`，也不需要自定义启动命令。
+
+如果改用自己的镜像，官方做法是在服务变量里设置 `RAILWAY_RUN_UID=0`，让主进程以 root 启动，再由入口脚本降权；本项目已经内置这一步。
+
+## 持久化与更新
+
+- `/app/data/gateway.db` 保存管理员密码哈希、渠道、模型路由、访问密钥摘要及加密副本、请求统计；WAL/SHM 文件在同一目录。
+- `MASTER_KEY` 留空时生成 `/app/data/gateway.db.master-key`，与数据库一起保存在卷内。恢复或迁移时必须同时保留数据库和该密钥文件，否则已保存的上游凭据无法解密。
+- 更新通过 GitHub 提交触发重新部署，继续使用同一个卷和密钥。
+- 渠道启停、脱敏开关、批量路由、访问密钥和统计都随卷保留；升级会自动补齐 SQLite 表和列。
+- SQLite 部署保持单副本；带卷的服务在切换部署时会有短暂停机。
+- 备份使用 Railway Volume 备份；恢复时数据库与主密钥必须配套。
 
 ## 基础设施定义
 
-`.railway/railway.ts` 使用 Railway 官方 IaC SDK，声明 `practice-loop/apiProxy` 的 `main` 分支、`relay` 服务、1 GB Volume、单副本、健康检查、变量和挂载目录。使用 fork 时同步修改 `github(...)` 的仓库地址；密钥使用 `preserve()` 保留已有平台值。
+`.railway/railway.ts` 使用 Railway 官方 IaC SDK，声明仓库源、`relay` 服务、512 MB 卷、单副本、`/healthz`、重启策略和变量。它通过 CLI 应用，**Railway 在部署时不会读取 `.railway/`**，单独推送文件不会改变服务设置。
 
 ```sh
 npm ci --prefix .railway
@@ -68,19 +103,7 @@ railway config plan
 railway config apply
 ```
 
-先创建名为 `relay` 的服务（变量可全部留空，默认即可启动），再执行配置；IaC 会把变量固定为 `admin / 123456` 与自动生成主密钥。IaC 应用后生成公共域名。模板编辑器与 IaC 是两种配置入口，发布模板按前一节逐项核对即可。`.railway/railway.ts` 由 CLI 应用，单独推送文件不会修改 Railway 服务设置。
-
-当前官方资料已将 `railway.json` / `railway.toml` 标为旧配置方式，因此本项目使用 `.railway/railway.ts`。Railway 在构建时自动识别 Dockerfile；IaC 通过 CLI 应用。
-
-## 持久化与更新
-
-- `/app/data/gateway.db` 保存管理员密码哈希、渠道、模型路由、访问密钥摘要及加密副本、请求统计；SQLite 的 WAL/SHM 文件位于同一目录。
-- `MASTER_KEY` 在 Railway Variables 保持稳定；留空时服务生成 `/app/data/gateway.db.master-key`，与数据库一起保存在 Volume。
-- 更新通过 GitHub 提交触发重新部署，继续使用同一个 Volume 和密钥。
-- 首次使用账户 `admin`、密码 `123456` 登录。首次启动可用 `ADMIN_API_KEY` 覆盖初始密码；初始化后密码哈希存入数据库。在“管理设置”改成至少 6 位的新密码后，重启、重新部署和修改 `ADMIN_API_KEY` 都不会覆盖已保存的新密码。
-- 渠道启停、脱敏开关、批量路由操作、访问密钥和统计同样随 Volume 保留。升级时自动补齐 SQLite 表和列，沿用现有渠道与凭据。
-- SQLite 部署保持单副本。Volume 切换部署时存在停止旧实例再启动新实例的时间窗口。
-- 备份使用 Railway Volume 备份，并保存 `MASTER_KEY`。恢复时配套恢复数据库与对应密钥。
+先有一个名为 `relay` 的服务即可，变量可以全部留空。应用后仍需在面板点一次 **Generate Domain**：官方文档明确「Generated Railway service domains are not included in `.railway/railway.ts`」，IaC 只能管理自定义域名，无法创建 Railway 自动域名。要免掉这一步，用前面的模板路径。
 
 ## 验收
 
@@ -88,8 +111,16 @@ railway config apply
 curl -fsS https://[Railway 域名]/healthz
 curl -fsS https://[Railway 域名]/v1/models -H "Authorization: Bearer [控制台创建的客户端密钥]"
 ```
-健康检查应返回 `{"status":"ok"}`。打开 `/admin`，用 `admin / 123456` 登录，添加渠道，勾选模型导入路由，并给控制台创建的访问密钥分配模型权限。重新部署后验证新管理员密码、渠道开关、路由和密钥复制仍有效。
 
-本地执行 `npm test` 分别验证默认账户、模板主密钥和卷内自动生成密钥，覆盖动态端口、健康检查、管理台静态资源、重启后密码与加密密钥保留。GitHub CI 另以空变量在 root 属主卷上执行 Docker 构建、降权运行、默认登录和容器重启检查。
+健康检查返回 `{"status":"ok"}`。打开 `/admin`，用 `admin / 123456` 登录，添加渠道，勾选模型导入路由，并给访问密钥分配模型权限。重新部署后确认新管理员密码、渠道开关、路由和密钥复制仍然有效。
 
-官方依据：[创建模板](https://docs.railway.com/guides/create)、[Volume](https://docs.railway.com/volumes/reference)、[IaC](https://docs.railway.com/infrastructure-as-code)。
+本地 `npm test` 覆盖四种部署模式：模板生成主密钥、卷内自动生成密钥、默认管理员、以及无任何变量的一键启动；同时验证动态端口、健康检查、管理台静态资源、重启后密码与加密密钥保留。GitHub CI 另以空变量在 root 属主卷上执行 Docker 构建、降权运行、默认登录和容器重启检查。
+
+官方依据：
+
+- [创建模板](https://docs.railway.com/templates/create)
+- [Public Networking](https://docs.railway.com/networking/public-networking)
+- [Healthchecks](https://docs.railway.com/deployments/healthchecks)
+- [Volumes](https://docs.railway.com/reference/volumes)
+- [Variables Reference](https://docs.railway.com/variables/reference)
+- [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code/reference)

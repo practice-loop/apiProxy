@@ -750,12 +750,19 @@ async function handle(req, res) {
 if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('PORT must be an integer from 1 to 65535');
 if (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0) throw new Error('UPSTREAM_TIMEOUT_MS must be positive');
 if (!Number.isInteger(config.maxBody) || config.maxBody < 1) throw new Error('MAX_BODY_BYTES must be a positive integer');
-if (!config.adminKey && !adminPassword) console.warn('ADMIN_API_KEY is unset; admin API requests return 503 until configured.');
-if (!config.masterKey) console.warn(`MASTER_KEY is unset; a stable key will be created at ${config.masterKeyFile}. Keep this file with the database across restarts.`);
-else console.warn(`Upstream credentials are encrypted with ${secretBox.source}. Keep MASTER_KEY stable across restarts.`);
+if (!config.masterKey) {
+  try {
+    console.warn(`MASTER_KEY is unset; using the generated key file at ${secretBox.source}. Keep this file with the database across restarts.`);
+  } catch (error) {
+    console.error(`Cannot create the master key file at ${config.masterKeyFile}: ${error.message}`);
+    console.error('Mount a writable volume at the database directory, or set MASTER_KEY explicitly.');
+    process.exit(1);
+  }
+} else console.warn(`Upstream credentials are encrypted with ${secretBox.source}. Keep MASTER_KEY stable across restarts.`);
 if (!isLoopback && !config.proxyKey) console.warn('PROXY_API_KEY is unset; clients must use a key created in the admin console at /admin.');
 else if (!isLoopback && config.proxyKey.length < 32) console.warn('PROXY_API_KEY is shorter than 32 characters; use a longer value for public deployments.');
-if (!isLoopback && config.adminKey === '123456') console.warn('Admin login is still using the initial password 123456. Change it in Admin Settings.');
+if (!isLoopback && config.adminKey && config.adminKey.length < 6) console.warn('ADMIN_API_KEY is shorter than 6 characters; change the admin password in Admin Settings.');
+if (!isLoopback && matchesAdminPassword('123456')) console.warn('Admin login is still using the initial password 123456. Change it in Admin Settings.');
 const server = http.createServer((req, res) => handle(req, res).catch((error) => {
   if (res.headersSent || res.destroyed) { res.destroy(error); return; }
   const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;

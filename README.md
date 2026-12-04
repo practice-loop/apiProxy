@@ -4,14 +4,18 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 
 ## Railway 部署
 
-项目已包含 Railway 模板所需的 Docker 入口、健康检查、持久化卷支持和 IaC 配置。部署清单：
+一键部署使用 Railway 模板：模板包含服务、512 MB 持久化卷、`/healthz` 健康检查和公网域名，点一次 **Deploy** 后直接得到 `https://[Railway 域名]/admin`，初始账户 `admin / 123456`。
 
-- 构建：仓库根目录 `Dockerfile`，Node.js 24。
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/[模板代码])
+
+模板发布前该按钮不可用。仓库自带的 Docker 入口：
+
+- 构建：根目录 `Dockerfile`，Railway 自动检测，Node.js 24。
 - 网络：`HOST=0.0.0.0`，监听 Railway 注入的 `PORT`，健康检查 `/healthz`。
-- 数据：Volume 挂载 `/app/data`，`DATABASE_PATH=/app/data/gateway.db`，单副本。
-- 变量：初始管理员账户 `admin / 123456`；`PROXY_API_KEY`、`MASTER_KEY` 可留空，留空时分别使用控制台创建的密钥和自动生成的主密钥。入口脚本修正卷权限后切换到 `node` 用户，无需额外变量。
+- 数据：卷挂载 `/app/data`，`DATABASE_PATH=/app/data/gateway.db`，单副本。
+- 变量：全部可选。`ADMIN_API_KEY` 只用于首次初始化密码；`PROXY_API_KEY`、`MASTER_KEY` 留空时分别使用控制台创建的密钥和卷内自动生成的主密钥。镜像以 root 启动，入口脚本修正卷属主后切到 `node` 运行。
 
-完整的 GitHub 部署、模板变量、模板分享按钮与更新步骤见 [Railway 部署指南](docs/railway.md)。[模板变量清单](.railway/template.env) 可直接粘贴到 Railway 模板编辑器；[基础设施定义](.railway/railway.ts) 已绑定 `practice-loop/apiProxy` 的 `main` 分支，开发工具依赖与网关运行时分开。模板需在 Railway 保存后生成真实一键部署链接。
+Railway 的 GitHub 直部署不会自动挂卷或生成域名，需要在面板点三次；完整步骤、模板创建方法、卷权限和验收见 [Railway 部署指南](docs/railway.md)。[基础设施定义](.railway/railway.ts) 供 `railway config apply` 使用，不参与自动构建。
 
 ## 快速启动
 
@@ -159,7 +163,7 @@ claude-model   Provider C  claude-sonnet      1
 
 | 变量 | 用途 | 默认值 |
 |---|---|---|
-| `HOST` / `PORT` | 监听地址/端口 | `127.0.0.1` / `8787` |
+| `HOST` / `PORT` | 监听地址/端口（Docker 镜像默认 `0.0.0.0`） | `127.0.0.1` / `8787` |
 | `ADMIN_API_KEY` | 首次初始化的管理员密码；已有数据库密码优先 | `123456`，账户 `admin` |
 | `PROXY_API_KEY` | 可选静态客户端 key | 空 |
 | `MASTER_KEY` | 上游 key 加密主密钥，任意非空字符串或 64 hex | 首次使用自动生成密钥文件 |
@@ -175,7 +179,7 @@ claude-model   Provider C  claude-sonnet      1
 
 ```sh
 cp .env.example .env
-# 初始账户 admin / 123456；配置 PROXY_API_KEY，MASTER_KEY 可留空后自动生成
+# 初始账户 admin / 123456；PROXY_API_KEY 可留空，MASTER_KEY 留空后自动生成
 docker compose up --build -d
 docker compose logs -f gateway
 ```
@@ -188,7 +192,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；自动模型列表与自动路由保持一致。
 - HTTP/2 失败不重放推理请求；模型发现事务化并合并同渠道并发任务。
-- 验证：`npm test`（含 Railway 动态端口、模板密钥、密码修改和重启持久化回归）。
+- 验证：`npm test`（含 Railway 动态端口、模板密钥、无变量一键启动、密码修改和重启持久化回归）。
 
 ## 项目结构
 
