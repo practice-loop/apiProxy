@@ -41,3 +41,15 @@ jobs:
           done
           docker exec relay-ci-smoke node scripts/healthcheck.mjs
           docker exec relay-ci-smoke test -f /app/data/gateway.db
+          ! docker logs relay-ci-smoke 2>&1 | grep -q 'No persistent volume is mounted'
+      - name: Warn when Railway runs without a volume
+        shell: bash
+        run: |
+          trap 'docker rm -f relay-ci-ephemeral >/dev/null 2>&1 || true' EXIT
+          docker run -d --name relay-ci-ephemeral -e PORT=8081 -e RAILWAY_SERVICE_ID=ci relay-ci >/dev/null
+          for attempt in {1..30}; do
+            if docker logs relay-ci-ephemeral 2>&1 | grep -q 'No persistent volume is mounted'; then break; fi
+            sleep 1
+          done
+          docker logs relay-ci-ephemeral 2>&1 | grep -q 'No persistent volume is mounted'
+          docker logs relay-ci-ephemeral 2>&1 | grep -q 'Attach a volume to this service at /app/data'

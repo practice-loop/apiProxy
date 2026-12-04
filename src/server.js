@@ -13,6 +13,7 @@ import { adaptRequest } from './adapt.js';
 import { requestUpstream } from './transport.js';
 import { anthropicRequestToChat, responsesRequestToChat, chatToAnthropicMessage, chatToResponsesObject } from './translate.js';
 import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders } from './stream.js';
+import { storageStatus } from './persistence.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const config = {
@@ -20,7 +21,8 @@ const config = {
   legacyUpstream: (process.env.UPSTREAM_BASE_URL ?? '').replace(/\/+$/, ''), legacyUpstreamKey: process.env.UPSTREAM_API_KEY ?? '',
   legacyModels: (process.env.MODELS ?? '').split(',').map((x) => x.trim()).filter(Boolean),
   proxyKey: process.env.PROXY_API_KEY ?? '', adminKey: process.env.ADMIN_API_KEY ?? '', masterKey: process.env.MASTER_KEY ?? '',
-  masterKeyFile: resolve(process.env.MASTER_KEY_FILE ?? `${process.env.DATABASE_PATH ?? 'data/gateway.db'}.master-key`),
+  databasePath: resolve(process.env.DATABASE_PATH || 'data/gateway.db'),
+  masterKeyFile: resolve(process.env.MASTER_KEY_FILE || `${resolve(process.env.DATABASE_PATH || 'data/gateway.db')}.master-key`),
   timeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS ?? 120000), maxBody: Number(process.env.MAX_BODY_BYTES ?? 8 * 1024 * 1024)
 };
 let adminPassword = store.getSetting('admin_password');
@@ -763,6 +765,26 @@ if (!isLoopback && !config.proxyKey) console.warn('PROXY_API_KEY is unset; clien
 else if (!isLoopback && config.proxyKey.length < 32) console.warn('PROXY_API_KEY is shorter than 32 characters; use a longer value for public deployments.');
 if (!isLoopback && config.adminKey && config.adminKey.length < 6) console.warn('ADMIN_API_KEY is shorter than 6 characters; change the admin password in Admin Settings.');
 if (!isLoopback && matchesAdminPassword('123456')) console.warn('Admin login is still using the initial password 123456. Change it in Admin Settings.');
+const onRailway = Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID);
+const storage = storageStatus({ databasePath: config.databasePath });
+if (onRailway && storage && !storage.persistent) {
+  console.warn('--------------------------------------------------------------------------');
+  console.warn('No persistent volume is mounted for the database directory.');
+  console.warn(`DATABASE_PATH=${config.databasePath} lives on the container filesystem (mount ${storage.mountPoint}, ${storage.fsType}).`);
+  console.warn('The next redeploy starts with an empty database, a new master key and the initial admin password.');
+  console.warn('Attach a volume to this service at /app/data, then redeploy. See docs/railway.md.');
+  console.warn('--------------------------------------------------------------------------');
+}
+if (onRailway && !config.masterKey && storage?.persistent) {
+  const keyStorage = storageStatus({ databasePath: config.masterKeyFile });
+  if (keyStorage && !keyStorage.persistent) {
+    console.warn('--------------------------------------------------------------------------');
+    console.warn(`The database is on a volume, but the master key file ${config.masterKeyFile} is not.`);
+    console.warn('A redeploy regenerates the key, and every saved upstream credential becomes undecryptable.');
+    console.warn('Set MASTER_KEY_FILE under the volume path, or set MASTER_KEY explicitly.');
+    console.warn('--------------------------------------------------------------------------');
+  }
+}
 const server = http.createServer((req, res) => handle(req, res).catch((error) => {
   if (res.headersSent || res.destroyed) { res.destroy(error); return; }
   const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;

@@ -90,6 +90,44 @@ Railway 挂载的卷初始属主是 root，而服务应以非 root 运行。镜�
 - SQLite 部署保持单副本；带卷的服务在切换部署时会有短暂停机。
 - 备份使用 Railway Volume 备份；恢复时数据库与主密钥必须配套。
 
+## 重新部署后数据消失
+
+Railway 的容器文件系统是临时的。每次部署都会用新镜像启动新容器，旧容器里写入的文件随之丢弃；只有挂载到该服务的 Volume 内的路径会保留。`/app/data` 只有真的挂上了卷才会持久化。
+
+| 现象 | 原因 | 确认方式 |
+|---|---|---|
+| 管理员密码回到 `123456`，渠道、路由、访问密钥、统计全部为空 | `/app/data` 没有挂卷，数据库写在容器层 | 服务 **Volumes** 为空；`stat -c '%d %n' / /app/data` 两个设备号相同 |
+| 渠道还在，但调用报凭据无法解密 | 数据库在卷上，主密钥文件不在卷上，重新部署后生成了新密钥 | `ls -la /app/data/gateway.db.master-key` 的修改时间是本次部署时间 |
+| 数据出现在另一个服务里 | 又点了一次模板部署，Railway 新建了服务和空卷 | 项目里有多个服务，各自挂着各自的卷 |
+
+在运行中的容器里确认：
+
+```sh
+railway link
+railway ssh --service relay
+stat -c '%d %n' / /app/data
+ls -la /app/data
+```
+
+两个设备号不同，说明 `/app/data` 是独立挂载，数据会跨部署保留；相同则说明它仍在容器文件系统上，下次部署必然清空。
+
+修复：
+
+1. 服务右键 → **Attach Volume**，挂载路径 `/app/data`，容量 512 MB。挂卷会触发一次重新部署，之后写入的数据才会保留。
+2. 可选加固：在 Variables 里设置 `MASTER_KEY`，每个部署单独生成：
+
+   ```sh
+   node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+   ```
+
+   这样即使卷被换掉或密钥文件丢失，数据库里的上游凭据仍能解密。不要把同一个 `MASTER_KEY` 写进公开模板给所有使用者共用。
+3. 重新部署后建一个渠道，再点一次 **Redeploy**，确认渠道、密码和密钥都还在。
+
+已经丢失的数据：没有挂卷时写入容器层的文件随旧容器一起销毁，Railway 不保留旧容器的文件系统；回滚部署只切换镜像，不恢复文件。如果卷仍然存在，只是被解绑或挂到了别的服务，把它重新挂到当前服务的 `/app/data` 就能读回。删除卷后有 48 小时恢复窗口，Railway 会把恢复链接发到邮箱。
+
+启动日志会在检测到「Railway 上运行且数据库目录不在独立挂载点」时打印 `No persistent volume is mounted for the database directory`，看到它说明下一次部署会清空数据。
+
+
 ## 基础设施定义
 
 `.railway/railway.ts` 使用 Railway 官方 IaC SDK，声明仓库源、`relay` 服务、512 MB 卷、单副本、`/healthz`、重启策略和变量。它通过 CLI 应用，**Railway 在部署时不会读取 `.railway/`**，单独推送文件不会改变服务设置。

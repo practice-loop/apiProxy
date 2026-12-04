@@ -15,7 +15,7 @@ Relay 对外提供 **Chat Completions、Responses、Anthropic Messages** 接口�
 - 数据：卷挂载 `/app/data`，`DATABASE_PATH=/app/data/gateway.db`，单副本。
 - 变量：全部可选。`ADMIN_API_KEY` 只用于首次初始化密码；`PROXY_API_KEY`、`MASTER_KEY` 留空时分别使用控制台创建的密钥和卷内自动生成的主密钥。镜像以 root 启动，入口脚本修正卷属主后切到 `node` 运行。
 
-Railway 的 GitHub 直部署不会自动挂卷或生成域名，需要在面板点三次；完整步骤、模板创建方法、卷权限和验收见 [Railway 部署指南](docs/railway.md)。[基础设施定义](.railway/railway.ts) 供 `railway config apply` 使用，不参与自动构建。
+Railway 的 GitHub 直部署不会自动挂卷或生成域名，需要在面板点三次；完整步骤、模板创建方法、卷权限和验收见 [Railway 部署指南](docs/railway.md)。重新部署后数据消失、渠道无法解密见 [排查步骤](docs/railway.md#重新部署后数据消失)。[基础设施定义](.railway/railway.ts) 供 `railway config apply` 使用，不参与自动构建。
 
 ## 快速启动
 

@@ -2,7 +2,7 @@ import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const filename = resolve(process.env.DATABASE_PATH ?? 'data/gateway.db');
+const filename = resolve(process.env.DATABASE_PATH || 'data/gateway.db');
 process.umask(0o077);
 mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
 let pendingLogs = [];
