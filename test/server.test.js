@@ -134,7 +134,13 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
 
   const adminPage = await fetch(`${gatewayUrl}/admin`);
   assert.equal(adminPage.status, 200);
-  assert.match(await adminPage.text(), /Relay 控制台/);
+  const adminHtml = await adminPage.text();
+  assert.match(adminHtml, /Relay 控制台/);
+  assert.match(adminHtml, /theme\.css/);
+  const theme = await fetch(`${gatewayUrl}/admin/theme.css`);
+  assert.equal(theme.status, 200);
+  assert.match(theme.headers.get('content-type'), /text\/css/);
+  assert.match(await theme.text(), /--primary: #8b7cff/);
   const adminScript = await fetch(`${gatewayUrl}/admin/app.js`);
   assert.equal(adminScript.status, 200);
   assert.match(adminScript.headers.get('content-type'), /javascript/);
@@ -276,7 +282,7 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
     body: JSON.stringify({ model: 'openai-model', messages: [{ role: 'user', content: 'native openai' }], max_tokens: 14 })
   });
   const openaiCompletion = await openaiResponse.json();
-  assert.equal(openaiResponse.status, 200);
+  assert.equal(openaiResponse.status, 200, JSON.stringify(openaiCompletion));
   assert.equal(openaiCompletion.model, 'openai-model');
   assert.equal(openaiCompletion.choices[0].message.content, 'native OpenAI');
   assert.equal(seen.at(-1).url, '/v1/chat/completions');

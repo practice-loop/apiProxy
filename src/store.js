@@ -3,6 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const filename = resolve(process.env.DATABASE_PATH || 'data/gateway.db');
+const REQUEST_LOG_RETENTION_DAYS = Number(process.env.REQUEST_LOG_RETENTION_DAYS ?? 30);
+if (!Number.isInteger(REQUEST_LOG_RETENTION_DAYS) || REQUEST_LOG_RETENTION_DAYS < 0 || REQUEST_LOG_RETENTION_DAYS > 3650) throw new Error('REQUEST_LOG_RETENTION_DAYS must be 0–3650');
 process.umask(0o077);
 mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
 let pendingLogs = [];
@@ -111,6 +113,39 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_discovered_models_model ON discovered_models(model_id);
 `);
+let requestLogFtsAvailable = false;
+try {
+  db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(public_model, upstream_name, request_id, status, content='request_logs', content_rowid='id', tokenize='trigram')");
+  db.exec('CREATE TABLE IF NOT EXISTS request_logs_fts_state (id INTEGER PRIMARY KEY CHECK(id=1), ready INTEGER NOT NULL)');
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ai AFTER INSERT ON request_logs BEGIN
+      INSERT INTO request_logs_fts(rowid, public_model, upstream_name, request_id, status) VALUES (new.id, new.public_model, new.upstream_name, new.request_id, CAST(new.status AS TEXT));
+    END;
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ad AFTER DELETE ON request_logs BEGIN
+      INSERT INTO request_logs_fts(request_logs_fts, rowid, public_model, upstream_name, request_id, status) VALUES ('delete', old.id, old.public_model, old.upstream_name, old.request_id, CAST(old.status AS TEXT));
+    END;
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_au AFTER UPDATE OF public_model, upstream_name, request_id, status ON request_logs BEGIN
+      INSERT INTO request_logs_fts(request_logs_fts, rowid, public_model, upstream_name, request_id, status) VALUES ('delete', old.id, old.public_model, old.upstream_name, old.request_id, CAST(old.status AS TEXT));
+      INSERT INTO request_logs_fts(rowid, public_model, upstream_name, request_id, status) VALUES (new.id, new.public_model, new.upstream_name, new.request_id, CAST(new.status AS TEXT));
+    END;
+  `);
+  const ready = db.prepare('SELECT ready FROM request_logs_fts_state WHERE id=1').get()?.ready === 1;
+  if (!ready) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec("INSERT INTO request_logs_fts(request_logs_fts) VALUES ('rebuild')");
+      db.prepare('INSERT INTO request_logs_fts_state(id, ready) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET ready=1').run();
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  }
+  requestLogFtsAvailable = true;
+} catch (error) {
+  console.warn(`request log FTS unavailable; using bounded-retention scan: ${error.message}`);
+}
+
 const upstreamColumns = db.prepare('PRAGMA table_info(upstreams)').all().map((column) => column.name);
 if (!upstreamColumns.includes('protocol')) db.exec("ALTER TABLE upstreams ADD COLUMN protocol TEXT NOT NULL DEFAULT 'responses'");
 if (!upstreamColumns.includes('auto_route')) db.exec('ALTER TABLE upstreams ADD COLUMN auto_route INTEGER NOT NULL DEFAULT 1');
@@ -321,44 +356,104 @@ export const store = {
     scheduleFlush();
   },
   flushPending() { flushPending(); },
+  cleanupExpiredRequestLogs(batchSize = 1000, now = Date.now()) {
+    if (REQUEST_LOG_RETENTION_DAYS === 0) return 0;
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 10000) throw new RangeError('batchSize must be 1–10000');
+    const cutoff = now - REQUEST_LOG_RETENTION_DAYS * 86400000;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = db.prepare(`DELETE FROM request_logs WHERE id IN (
+        SELECT id FROM request_logs WHERE created_at < ? ORDER BY created_at LIMIT ?
+      )`).run(cutoff, batchSize);
+      db.exec('COMMIT');
+      return result.changes;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  },
   listRequests({ page = 1, pageSize = 20, query = '' } = {}) {
     flushPending();
-    const where = query ? "WHERE instr(lower(COALESCE(public_model,'') || ' ' || COALESCE(upstream_name,'') || ' ' || request_id || ' ' || status), lower(?)) > 0" : '';
-    const args = query ? [query] : [];
+    const search = String(query ?? '').trim().slice(0, 160);
+    let where = '';
+    let args = [];
+    if (search && requestLogFtsAvailable && search.length >= 3) {
+      where = 'WHERE id IN (SELECT rowid FROM request_logs_fts WHERE request_logs_fts MATCH ?)';
+      args = [`"${search.replaceAll('"', '""')}"`];
+    } else if (search) {
+      where = "WHERE instr(lower(COALESCE(public_model,'') || ' ' || COALESCE(upstream_name,'') || ' ' || request_id || ' ' || status), lower(?)) > 0";
+      args = [search];
+    }
     const total = db.prepare(`SELECT COUNT(*) AS total FROM request_logs ${where}`).get(...args).total;
     const data = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at
       FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, pageSize, (page - 1) * pageSize);
     return { data, total, page, page_size: pageSize };
   },
   getOverview() {
-    // Flush buffered request logs so the dashboard never lags behind the live traffic it reports.
+    // Read request logs once for all 24-hour metrics rather than repeating range scans.
     flushPending();
+    const now = Date.now();
+    const cutoff = now - 86400000;
     const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM upstreams) AS upstreams_total,
       (SELECT COUNT(*) FROM upstreams WHERE enabled=1) AS upstreams_enabled,
       (SELECT COUNT(DISTINCT public_model) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS models_total,
       (SELECT COUNT(*) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS routes_enabled,
-      (SELECT COUNT(*) FROM api_keys WHERE enabled=1) AS keys_enabled,
-      (SELECT COUNT(*) FROM request_logs WHERE created_at >= ?) AS requests_24h,
-      (SELECT COALESCE(SUM(input_tokens),0) FROM request_logs WHERE created_at >= ?) AS input_tokens_24h,
-      (SELECT COALESCE(SUM(output_tokens),0) FROM request_logs WHERE created_at >= ?) AS output_tokens_24h`).get(Date.now() - 86400000, Date.now() - 86400000, Date.now() - 86400000);
-    const byStatus = db.prepare(`SELECT CASE WHEN status < 400 THEN 'success' WHEN status < 500 THEN 'client_error' ELSE 'upstream_error' END AS category,
-      COUNT(*) AS requests FROM request_logs WHERE created_at >= ? GROUP BY category`).all(Date.now() - 86400000);
-    const byProvider = db.prepare(`SELECT COALESCE(upstream_name, '未路由') AS name, COUNT(*) AS requests,
-      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens FROM request_logs
-      WHERE created_at >= ? GROUP BY upstream_name ORDER BY requests DESC LIMIT 8`).all(Date.now() - 86400000);
-    const byModel = db.prepare(`SELECT COALESCE(public_model, '未知模型') AS name, COUNT(*) AS requests,
-      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens FROM request_logs
-      WHERE created_at >= ? GROUP BY public_model ORDER BY requests DESC LIMIT 8`).all(Date.now() - 86400000);
-    const latency = db.prepare('SELECT COALESCE(AVG(duration_ms),0) AS average_ms FROM request_logs WHERE created_at >= ?').get(Date.now() - 86400000);
-    const firstHour = Math.floor(Date.now() / 3600000) * 3600000 - 23 * 3600000;
-    const buckets = new Map(db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour, COUNT(*) AS requests,
-      SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) AS errors FROM request_logs WHERE created_at >= ? GROUP BY hour`).all(firstHour).map((row) => [row.hour, row]));
-    const hourly = Array.from({ length: 24 }, (_, index) => { const hour = firstHour + index * 3600000; return buckets.get(hour) ?? { hour, requests: 0, errors: 0 }; });
+      (SELECT COUNT(*) FROM api_keys WHERE enabled=1) AS keys_enabled`).get();
+    const aggregates = db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour,
+      upstream_name, public_model,
+      CASE WHEN status < 400 THEN 'success' WHEN status < 500 THEN 'client_error' ELSE 'upstream_error' END AS category,
+      COUNT(*) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+      SUM(duration_ms) AS duration_total
+      FROM request_logs WHERE created_at >= ?
+      GROUP BY hour, upstream_name, public_model, category`).all(cutoff);
+    const statusCounts = new Map();
+    const providers = new Map();
+    const models = new Map();
+    const hours = new Map();
+    let requests24h = 0; let inputTokens24h = 0; let outputTokens24h = 0; let durationTotal = 0;
+    for (const row of aggregates) {
+      const requests = Number(row.requests);
+      const inputTokens = Number(row.input_tokens ?? 0);
+      const outputTokens = Number(row.output_tokens ?? 0);
+      requests24h += requests; inputTokens24h += inputTokens; outputTokens24h += outputTokens;
+      durationTotal += Number(row.duration_total ?? 0);
+      statusCounts.set(row.category, (statusCounts.get(row.category) ?? 0) + requests);
+      const providerName = row.upstream_name ?? '未路由';
+      const provider = providers.get(providerName) ?? { name: providerName, requests: 0, input_tokens: 0, output_tokens: 0 };
+      provider.requests += requests; provider.input_tokens += inputTokens; provider.output_tokens += outputTokens;
+      providers.set(providerName, provider);
+      const modelName = row.public_model ?? '未知模型';
+      const model = models.get(modelName) ?? { name: modelName, requests: 0, input_tokens: 0, output_tokens: 0 };
+      model.requests += requests; model.input_tokens += inputTokens; model.output_tokens += outputTokens;
+      models.set(modelName, model);
+      const hour = hours.get(row.hour) ?? { hour: row.hour, requests: 0, errors: 0 };
+      hour.requests += requests;
+      if (row.category !== 'success') hour.errors += requests;
+      hours.set(row.hour, hour);
+    }
+    const byStatus = [...statusCounts].map(([category, requests]) => ({ category, requests }));
+    const byProvider = [...providers.values()].sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
+    const byModel = [...models.values()].sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
+    const firstHour = Math.floor(now / 3600000) * 3600000 - 23 * 3600000;
+    const hourly = Array.from({ length: 24 }, (_, index) => hours.get(firstHour + index * 3600000) ?? { hour: firstHour + index * 3600000, requests: 0, errors: 0 });
     const recent = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms,
       input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all();
-    return { ...counts, average_ms: Math.round(latency.average_ms), hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
+    return { ...counts, requests_24h: requests24h, input_tokens_24h: inputTokens24h, output_tokens_24h: outputTokens24h,
+      average_ms: requests24h ? Math.round(durationTotal / requests24h) : 0, hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
   }
 };
+
+function scheduleRequestLogCleanup(delay = 10_000) {
+  if (REQUEST_LOG_RETENTION_DAYS === 0) return;
+  const timer = setTimeout(() => {
+    let deleted = 0;
+    try { deleted = store.cleanupExpiredRequestLogs(1000); }
+    catch (error) { console.error(`request log retention cleanup failed: ${error.message}`); }
+    scheduleRequestLogCleanup(deleted === 1000 ? 60_000 : 6 * 60 * 60_000);
+  }, delay);
+  timer.unref?.();
+}
+scheduleRequestLogCleanup();
 
 export function closeStore() { db.close(); }

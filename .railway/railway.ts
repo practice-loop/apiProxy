@@ -22,7 +22,8 @@ export default defineRailway(() => {
       PROXY_API_KEY: preserve(),
       MASTER_KEY: preserve(),
       UPSTREAM_TIMEOUT_MS: '120000',
-      MAX_BODY_BYTES: '8388608'
+      MAX_BODY_BYTES: '8388608',
+      REQUEST_LOG_RETENTION_DAYS: '30'
     }
   });
   return project('relay', { resources: [gateway, data] });

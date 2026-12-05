@@ -88,12 +88,13 @@ async function createSession(url, { tls, h2 }, pool) {
   if (h2) connectOptions.settings = h2;
   if (!connectOptions.ALPNProtocols) connectOptions.ALPNProtocols = ['h2', 'http/1.1'];
   const client = http2.connect(url.origin, connectOptions);
-  const entry = { client, active: 0, lastUsed: Date.now(), closed: false, dedicated: !pool, pending: new Set() };
+  const entry = { client, active: 0, lastUsed: Date.now(), closed: false, ready: false, dedicated: !pool, pending: new Set() };
+  if (pool) pool.push(entry);
   client.on('error', () => {});
   client.setMaxListeners(0);
   client.on('close', () => {
     entry.closed = true;
-    if (pool) { const index = pool.indexOf(entry); if (index !== -1) pool.splice(index, 1); }
+    dropsession(pool, entry);
     for (const fail of [...entry.pending]) fail(new Error('Upstream HTTP/2 session closed'), false);
   });
   client.on('error', (error) => {
@@ -112,14 +113,19 @@ async function createSession(url, { tls, h2 }, pool) {
   try {
     await once(client, 'connect');
   } catch (error) {
+    entry.closed = true;
+    dropsession(pool, entry);
     client.close();
     throw error;
   }
+  if (entry.closed) throw new Error('Upstream HTTP/2 session closed during connect');
   if (client.alpnProtocol && client.alpnProtocol !== 'h2') {
+    entry.closed = true;
+    dropsession(pool, entry);
     client.close();
     throw new H2Unavailable();
   }
-  if (pool) pool.push(entry);
+  entry.ready = true;
   return entry;
 }
 
@@ -127,7 +133,7 @@ async function acquireSession(url, options, pool) {
   if (H2_POOL_DISABLED) return createSession(url, options, null);
   let best = null;
   for (const entry of pool) {
-    if (entry.closed) continue;
+    if (entry.closed || !entry.ready) continue;
     if (entry.active >= MAX_STREAMS_PER_SESSION) continue;
     if (!best || entry.active < best.active) best = entry;
   }

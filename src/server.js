@@ -3,7 +3,6 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual, scryptSync } from
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { once } from 'node:events';
 import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse, parseSseFrames, sseFrameData, UnsupportedFeatureError } from './protocol.js';
 import { store } from './store.js';
 import { createSecretBox, SecretBoxError } from './secrets.js';
@@ -12,7 +11,7 @@ import { redactRequest } from './redact.js';
 import { adaptRequest } from './adapt.js';
 import { requestUpstream } from './transport.js';
 import { anthropicRequestToChat, responsesRequestToChat, chatToAnthropicMessage, chatToResponsesObject } from './translate.js';
-import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders } from './stream.js';
+import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders, writeWithBackpressure } from './stream.js';
 import { storageStatus } from './persistence.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -223,80 +222,90 @@ function guardPrivacy(payload, route) {
   return outcome.value;
 }
 function chatUsage(response) { const usage = response?.usage ?? {}; return { prompt_tokens: usage.input_tokens ?? 0, completion_tokens: usage.output_tokens ?? 0, total_tokens: usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)) }; }
-function sendSse(res, payload) { res.write(`data: ${JSON.stringify(payload)}\n\n`); }
+async function sendSseData(res, data) { if (!await writeWithBackpressure(res, `data: ${data}\n\n`)) throw Object.assign(new Error('Client disconnected while streaming'), { code: 'CLIENT_DISCONNECTED' }); }
+async function sendSse(res, payload) { return sendSseData(res, JSON.stringify(payload)); }
+async function sendSseDone(res) { await sendSseData(res, '[DONE]'); res.end(); }
 function chatChunk(id, created, model, delta, reason = null) { return { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: reason }] }; }
 async function streamOpenAI(upstream, res, model) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
   const decoder = new TextDecoder(); let buffer = ''; let usage = null;
-  const consume = (chunk) => {
+  const consume = async (chunk) => {
     buffer += chunk; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
-    for (const frame of parsed.frames) { const data = sseFrameData(frame); if (data === '[DONE]') { res.write('data: [DONE]\n\n'); continue; } if (!data) continue; try { const payload = JSON.parse(data); if (payload.usage) usage = payload.usage; payload.model = model; sendSse(res, payload); } catch { /* ignore malformed upstream frame */ } }
+    for (const frame of parsed.frames) {
+      const data = sseFrameData(frame);
+      if (data === '[DONE]') { await sendSseData(res, '[DONE]'); continue; }
+      if (!data) continue;
+      let payload; try { payload = JSON.parse(data); } catch { continue; }
+      if (payload.usage) usage = payload.usage;
+      payload.model = model;
+      await sendSse(res, payload);
+    }
   };
-  try { for await (const chunk of upstream.body) consume(decoder.decode(chunk, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); res.end(); return { status: 200, usage }; }
-  catch (error) { if (!res.destroyed) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage: null }; }
+  try { for await (const chunk of upstream.body) await consume(decoder.decode(chunk, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); res.end(); return { status: 200, usage }; }
+  catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage: null }; }
 }
 async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
   const decoder = new TextDecoder(); let buffer = ''; let id = `chatcmpl-${requestId}`; const created = Math.floor(Date.now() / 1000);
   let started = false; let ended = false; let reason = 'stop'; let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-  const chunk = (delta, finish = null) => { if (!started) { started = true; sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } sendSse(res, chatChunk(id, created, model, delta, finish)); };
-  const consume = (input) => {
+  const chunk = async (delta, finish = null) => { if (!started) { started = true; await sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } await sendSse(res, chatChunk(id, created, model, delta, finish)); };
+  const consume = async (input) => {
     buffer += input; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
     for (const frame of parsed.frames) {
       const data = sseFrameData(frame); if (!data) continue; let event; try { event = JSON.parse(data); } catch { continue; }
       switch (event.type) {
         case 'message_start': id = `chatcmpl-${event.message?.id ?? requestId}`; usage.prompt_tokens = event.message?.usage?.input_tokens ?? 0; break;
-        case 'content_block_start': if (event.content_block?.type === 'tool_use') chunk({ tool_calls: [{ index: event.index ?? 0, id: event.content_block.id, type: 'function', function: { name: event.content_block.name, arguments: '' } }] }); break;
+        case 'content_block_start': if (event.content_block?.type === 'tool_use') await chunk({ tool_calls: [{ index: event.index ?? 0, id: event.content_block.id, type: 'function', function: { name: event.content_block.name, arguments: '' } }] }); break;
         case 'content_block_delta':
-          if (event.delta?.type === 'text_delta') chunk({ content: event.delta.text ?? '' });
-          else if (event.delta?.type === 'thinking_delta') chunk({ reasoning_content: event.delta.thinking ?? '' });
-          if (event.delta?.type === 'input_json_delta') chunk({ tool_calls: [{ index: event.index ?? 0, function: { arguments: event.delta.partial_json ?? '' } }] });
+          if (event.delta?.type === 'text_delta') await chunk({ content: event.delta.text ?? '' });
+          else if (event.delta?.type === 'thinking_delta') await chunk({ reasoning_content: event.delta.thinking ?? '' });
+          if (event.delta?.type === 'input_json_delta') await chunk({ tool_calls: [{ index: event.index ?? 0, function: { arguments: event.delta.partial_json ?? '' } }] });
           break;
         case 'message_delta': {
           const stop = event.delta?.stop_reason; reason = stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop';
           usage.completion_tokens = event.usage?.output_tokens ?? 0; usage.total_tokens = usage.prompt_tokens + usage.completion_tokens; break;
         }
         case 'message_stop':
-          if (!started) chunk({}); chunk({}, reason);
-          if (includeUsage) sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage });
-          res.end('data: [DONE]\n\n'); ended = true; break;
+          if (!started) await chunk({}); await chunk({}, reason);
+          if (includeUsage) await sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage });
+          await sendSseDone(res); ended = true; break;
         case 'error': throw new Error(event.error?.message ?? 'Anthropic stream failed');
       }
     }
   };
-  try { for await (const bytes of upstream.body) consume(decoder.decode(bytes, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); if (!ended && !res.destroyed) { sendSse(res, { error: { message: 'Anthropic stream ended without message_stop', type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); return { status: 502, usage }; } return { status: 200, usage }; }
-  catch (error) { if (!res.destroyed && !res.writableEnded) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage }; }
+  try { for await (const bytes of upstream.body) await consume(decoder.decode(bytes, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); if (!ended && !res.destroyed) { await sendSse(res, { error: { message: 'Anthropic stream ended without message_stop', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } return { status: 200, usage }; }
+  catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed && !res.writableEnded) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage }; }
 }
 async function streamResponses(upstream, res, requestId, model, includeUsage) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
   const decoder = new TextDecoder(); let buffer = ''; let response = null; let started = false; let textSent = false; let toolIndexes = new Map();
   let id = `chatcmpl-${requestId}`; let created = Math.floor(Date.now() / 1000); let reason = 'stop'; let usage = null;
-  const chunk = (delta, finish = null) => { if (!started) { started = true; sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } sendSse(res, chatChunk(id, created, model, delta, finish)); };
-  const consume = (input) => {
+  const chunk = async (delta, finish = null) => { if (!started) { started = true; await sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } await sendSse(res, chatChunk(id, created, model, delta, finish)); };
+  const consume = async (input) => {
     buffer += input; const parsed = parseResponsesSse(buffer); buffer = parsed.rest;
     for (const event of parsed.events) {
       if (event.type === 'malformed_upstream_event') continue;
       if (event.type === 'response.created' || event.type === 'response.in_progress') { response = event.response ?? response; if (response?.id) id = `chatcmpl-${response.id.replace(/^resp_/, '')}`; if (response?.created_at) created = response.created_at; }
-      else if (event.type === 'response.output_text.delta') { textSent = true; chunk({ content: event.delta ?? '' }); }
-      else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') chunk({ reasoning_content: event.delta ?? '' });
-      else if (event.type === 'response.refusal.delta') chunk({ refusal: event.delta ?? '' });
-      else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') { const index = event.output_index ?? toolIndexes.size; toolIndexes.set(event.item.id, index); chunk({ tool_calls: [{ index, id: event.item.call_id, type: 'function', function: { name: event.item.name ?? '', arguments: '' } }] }); }
-      else if (event.type === 'response.function_call_arguments.delta') { const index = toolIndexes.get(event.item_id); if (index !== undefined) chunk({ tool_calls: [{ index, function: { arguments: event.delta ?? '' } }] }); }
+      else if (event.type === 'response.output_text.delta') { textSent = true; await chunk({ content: event.delta ?? '' }); }
+      else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') await chunk({ reasoning_content: event.delta ?? '' });
+      else if (event.type === 'response.refusal.delta') await chunk({ refusal: event.delta ?? '' });
+      else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') { const index = event.output_index ?? toolIndexes.size; toolIndexes.set(event.item.id, index); await chunk({ tool_calls: [{ index, id: event.item.call_id, type: 'function', function: { name: event.item.name ?? '', arguments: '' } }] }); }
+      else if (event.type === 'response.function_call_arguments.delta') { const index = toolIndexes.get(event.item_id); if (index !== undefined) await chunk({ tool_calls: [{ index, function: { arguments: event.delta ?? '' } }] }); }
       else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
         response = event.response ?? response; const output = response?.output ?? []; const text = output.filter((item) => item.type === 'message').flatMap((item) => item.content ?? []).filter((part) => part.type === 'output_text').map((part) => part.text ?? '').join('');
-        if (!textSent && text) chunk({ content: text });
+        if (!textSent && text) await chunk({ content: text });
         const calls = output.filter((item) => item.type === 'function_call');
-        for (let i = 0; i < calls.length; i++) if (!toolIndexes.has(calls[i].id)) chunk({ tool_calls: [{ index: i, id: calls[i].call_id, type: 'function', function: { name: calls[i].name, arguments: calls[i].arguments ?? '{}' } }] });
+        for (let i = 0; i < calls.length; i++) if (!toolIndexes.has(calls[i].id)) await chunk({ tool_calls: [{ index: i, id: calls[i].call_id, type: 'function', function: { name: calls[i].name, arguments: calls[i].arguments ?? '{}' } }] });
         reason = calls.length ? 'tool_calls' : response?.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : 'stop';
         usage = chatUsage(response);
       } else if (event.type === 'response.failed' || event.type === 'error') throw new Error(event.error?.message ?? 'Responses stream failed');
     }
   };
-  try { for await (const bytes of upstream.body) consume(decoder.decode(bytes, { stream: true })); consume(decoder.decode()); if (buffer.trim()) consume(`${buffer}\n\n`); if (res.destroyed) return { status: 499, usage }; if (!['completed', 'incomplete'].includes(response?.status)) { sendSse(res, { error: { message: 'Responses stream ended without completed response', type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); return { status: 502, usage }; } if (!started) chunk({}); chunk({}, reason); if (includeUsage && usage) sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage }); res.end('data: [DONE]\n\n'); return { status: 200, usage }; }
-  catch (error) { if (!res.destroyed) { sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); res.end('data: [DONE]\n\n'); } return { status: 502, usage }; }
+  try { for await (const bytes of upstream.body) await consume(decoder.decode(bytes, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); if (res.destroyed) return { status: 499, usage }; if (!['completed', 'incomplete'].includes(response?.status)) { await sendSse(res, { error: { message: 'Responses stream ended without completed response', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } if (!started) await chunk({}); await chunk({}, reason); if (includeUsage && usage) await sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage }); await sendSseDone(res); return { status: 200, usage }; }
+  catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage }; }
 }
 async function handleChat(req, res, requestId, identity) {
   const started = Date.now(); let input; let selected = null; let logged = false;
@@ -383,13 +392,14 @@ async function pipeRawResponse(upstream, res, requestId, log, abort, usageProtoc
     if (upstream.body) {
       for await (const chunk of upstream.body) {
         observeUsage(chunk);
-        if (!res.write(chunk)) await once(res, 'drain');
+        if (!await writeWithBackpressure(res, chunk)) { log(499); return; }
       }
     }
     res.end();
     observeUsage(new Uint8Array(), true);
     log(upstream.status, usage);
   } catch (error) {
+    if (res.destroyed || abort.signal.aborted) { log(499); return; }
     log(502);
     if (!res.destroyed) res.destroy(error);
   } finally { abort.cleanup(); }
@@ -447,27 +457,28 @@ async function handleInbound(req, res, requestId, identity, format) {
         : new ResponsesWriter(res, { model: input.model, id: `resp_${requestId}` });
       let reason = 'stop';
       const result = await pumpUpstream(upstream, protocol, {
-        onReasoning(delta) {
+        async onReasoning(delta) {
           if (!delta) return;
-          if (typeof writer.reasoning === 'function') writer.reasoning(delta);
-          else if (typeof writer.thinking === 'function') writer.thinking(delta);
+          if (typeof writer.reasoning === 'function') await writer.reasoning(delta);
+          else if (typeof writer.thinking === 'function') await writer.thinking(delta);
         },
-        onDelta(delta) {
-          if (delta?.content) writer.text(delta.content);
-          else if (delta?.refusal) writer.text(delta.refusal);
+        async onDelta(delta) {
+          if (delta?.content) await writer.text(delta.content);
+          else if (delta?.refusal) await writer.text(delta.refusal);
           for (const call of delta?.tool_calls ?? []) {
-            if (call.id) writer.toolStart(call.index ?? 0, call.id, call.function?.name ?? '');
-            if (call.function?.arguments) writer.toolArgs(call.index ?? 0, call.function.arguments);
+            if (call.id) await writer.toolStart(call.index ?? 0, call.id, call.function?.name ?? '');
+            if (call.function?.arguments) await writer.toolArgs(call.index ?? 0, call.function.arguments);
           }
         },
-        onToolStart(key2, id, name) { writer.toolStart(key2, id, name); },
-        onToolArgs(key2, partial) { writer.toolArgs(key2, partial); },
-        onToolFinal(id, name, args) { writer.toolFinal?.(id, name, args); },
+        async onToolStart(key2, id, name) { await writer.toolStart(key2, id, name); },
+        async onToolArgs(key2, partial) { await writer.toolArgs(key2, partial); },
+        async onToolFinal(id, name, args) { await writer.toolFinal?.(id, name, args); },
         onFinishReason(r) { if (r) reason = r; }
       });
-      log(result.error ? 502 : 200, result.usage);
-      if (result.error) writer.fail(result.error.message);
-      else writer.finish(reason, result.usage?.completion_tokens ?? 0, result.usage?.prompt_tokens ?? 0);
+      if (res.destroyed) { log(499, result.usage); return; }
+      if (result.status === 499) { log(499, result.usage); return; }
+      if (result.error || result.status >= 400) { log(502, result.usage); await writer.fail(result.error?.message ?? 'Upstream stream unavailable'); }
+      else { await writer.finish(reason, result.usage?.completion_tokens ?? 0, result.usage?.prompt_tokens ?? 0); log(200, result.usage); }
     } finally { abort.cleanup(); }
     return;
   }
@@ -722,7 +733,7 @@ async function handleAdminApi(req, res, url) {
     throw apiError(404, 'Admin API route not found', 'not_found');
   } catch (error) { return adminError(res, error); }
 }
-const assets = new Map([['/admin', ['index.html', 'text/html; charset=utf-8']], ['/admin/', ['index.html', 'text/html; charset=utf-8']], ['/admin/index.html', ['index.html', 'text/html; charset=utf-8']], ['/admin/app.js', ['app.js', 'text/javascript; charset=utf-8']], ['/admin/styles.css', ['styles.css', 'text/css; charset=utf-8']]]);
+const assets = new Map([['/admin', ['index.html', 'text/html; charset=utf-8']], ['/admin/', ['index.html', 'text/html; charset=utf-8']], ['/admin/index.html', ['index.html', 'text/html; charset=utf-8']], ['/admin/app.js', ['app.js', 'text/javascript; charset=utf-8']], ['/admin/styles.css', ['styles.css', 'text/css; charset=utf-8']], ['/admin/theme.css', ['theme.css', 'text/css; charset=utf-8']]]);
 function serveAdmin(res, pathname) {
   const asset = assets.get(pathname); if (!asset) return false;
   try {

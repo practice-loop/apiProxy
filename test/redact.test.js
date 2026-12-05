@@ -121,6 +121,33 @@ test('bounded custom quantifiers are accepted and catastrophic forms are rejecte
   assert.ok(normalizePrivacyConfig({ patterns: ['a{1000000}'] }).error);
 });
 
+test('email rule has bounded work on large plain text and adversarial inputs', () => {
+  const address = `${'a'.repeat(64)}@${'d'.repeat(63)}.${'e'.repeat(63)}.com`;
+  const masked = redactDeep({ text: `contact ${address}` }, MASK).value.text;
+  assert.ok(masked.includes('a***@'));
+  assert.ok(!masked.includes(address));
+
+  const large = 'x'.repeat(64 * 1024);
+  let started = performance.now();
+  const result = redactDeep({ text: large }, MASK);
+  let elapsed = performance.now() - started;
+  assert.equal(result.value.text, large);
+  assert.equal(result.changes, 0);
+  assert.ok(elapsed < 1000, `64 KiB no-@ text took ${elapsed.toFixed(1)} ms`);
+
+  const adversarial = [
+    ('x'.repeat(80) + '@').repeat(1600),
+    `a@${'a.'.repeat(64 * 1024)}`,
+    `${'a'.repeat(64)}@example.com`
+  ];
+  for (const text of adversarial) {
+    started = performance.now();
+    redactDeep({ text }, MASK);
+    elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `bounded candidate took ${elapsed.toFixed(1)} ms`);
+  }
+});
+
 test('URL query string still masks API keys and JWTs', () => {
   const out = redactDeep({ url: 'https://example.com/?key=sk-abcdefghij0123456789&token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456&mail=person@example.com' }, MASK);
   assert.ok(!out.value.url.includes('sk-abcdefghij0123456789'));

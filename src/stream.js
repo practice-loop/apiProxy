@@ -1,9 +1,31 @@
 // SSE writers: consume a normalized chat-chunk event stream and emit Anthropic or OpenAI Responses events.
 import { parseSseFrames, sseFrameData, parseResponsesSse } from './protocol.js';
 
-export function writeSse(res, event, payload) {
-  if (event) res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-  else res.write(`data: ${JSON.stringify(payload)}\n\n`);
+export async function writeWithBackpressure(res, chunk) {
+  if (res.destroyed || res.writableEnded) return false;
+  if (res.write(chunk)) return true;
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      res.off('error', onError);
+    };
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    const onError = (error) => { cleanup(); reject(error); };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onError);
+    if (res.destroyed || res.writableEnded) onClose();
+  });
+}
+
+export async function writeSse(res, event, payload) {
+  const frame = event
+    ? `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
+    : `data: ${JSON.stringify(payload)}\n\n`;
+  if (!await writeWithBackpressure(res, frame)) throw Object.assign(new Error('Client disconnected while streaming'), { code: 'CLIENT_DISCONNECTED' });
+  return true;
 }
 
 export function sseHeaders() {
@@ -17,14 +39,14 @@ export async function pumpUpstream(upstream, protocol, handlers) {
   let buffer = '';
   let usage = null;
   const functionCallKeys = new Map();
-  const emitChatFrame = (payload) => {
+  const emitChatFrame = async (payload) => {
     const choice = payload?.choices?.[0] ?? {};
     const delta = choice.delta ?? {};
     if (payload?.usage) usage = { prompt_tokens: payload.usage.prompt_tokens ?? 0, completion_tokens: payload.usage.completion_tokens ?? 0 };
-    handlers.onDelta?.(delta);
-    if (choice.finish_reason) handlers.onFinishReason?.(choice.finish_reason);
+    await handlers.onDelta?.(delta);
+    if (choice.finish_reason) await handlers.onFinishReason?.(choice.finish_reason);
   };
-  const consume = (input) => {
+  const consume = async (input) => {
     if (!input) return;
     if (protocol === 'openai') {
       buffer += input;
@@ -33,7 +55,9 @@ export async function pumpUpstream(upstream, protocol, handlers) {
       for (const frame of parsed.frames) {
         const data = sseFrameData(frame);
         if (!data || data === '[DONE]') continue;
-        try { emitChatFrame(JSON.parse(data)); } catch { /* ignore malformed frame */ }
+        let payload;
+        try { payload = JSON.parse(data); } catch { continue; }
+        await emitChatFrame(payload);
       }
       return;
     }
@@ -43,29 +67,28 @@ export async function pumpUpstream(upstream, protocol, handlers) {
       buffer = parsed.rest;
       for (const event of parsed.events) {
         if (event.type === 'malformed_upstream_event') continue;
-        if (event.type === 'response.output_text.delta') handlers.onDelta?.({ content: event.delta ?? '' });
-        else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') handlers.onReasoning?.(event.delta ?? '');
-        else if (event.type === 'response.refusal.delta') handlers.onDelta?.({ refusal: event.delta ?? '' });
+        if (event.type === 'response.output_text.delta') await handlers.onDelta?.({ content: event.delta ?? '' });
+        else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') await handlers.onReasoning?.(event.delta ?? '');
+        else if (event.type === 'response.refusal.delta') await handlers.onDelta?.({ refusal: event.delta ?? '' });
         else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
           functionCallKeys.set(event.item.id, event.item.call_id);
-          handlers.onToolStart?.(event.item.call_id, event.item.call_id, event.item.name ?? '');
+          await handlers.onToolStart?.(event.item.call_id, event.item.call_id, event.item.name ?? '');
         } else if (event.type === 'response.function_call_arguments.delta') {
-          handlers.onToolArgs?.(functionCallKeys.get(event.item_id) ?? event.item_id, event.delta ?? '');
+          await handlers.onToolArgs?.(functionCallKeys.get(event.item_id) ?? event.item_id, event.delta ?? '');
         } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
           const response = event.response ?? {};
           const u = response.usage ?? {};
           usage = { prompt_tokens: u.input_tokens ?? 0, completion_tokens: u.output_tokens ?? 0 };
           const reason = response.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : 'stop';
-          handlers.onFinishReason?.(reason);
+          await handlers.onFinishReason?.(reason);
           const calls = (response.output ?? []).filter((item) => item.type === 'function_call');
-          for (const call of calls) handlers.onToolFinal?.(call.call_id, call.name, call.arguments ?? '{}');
+          for (const call of calls) await handlers.onToolFinal?.(call.call_id, call.name, call.arguments ?? '{}');
         } else if (event.type === 'response.failed' || event.type === 'error') {
           throw new Error(event.error?.message ?? 'Responses stream failed');
         }
       }
       return;
     }
-    // anthropic
     buffer += input;
     const parsed = parseSseFrames(buffer);
     buffer = parsed.rest;
@@ -79,21 +102,21 @@ export async function pumpUpstream(upstream, protocol, handlers) {
           usage = { prompt_tokens: event.message?.usage?.input_tokens ?? 0, completion_tokens: 0 };
           break;
         case 'content_block_start':
-          if (event.content_block?.type === 'tool_use') handlers.onToolStart?.(event.index ?? 0, event.content_block.id, event.content_block.name);
+          if (event.content_block?.type === 'tool_use') await handlers.onToolStart?.(event.index ?? 0, event.content_block.id, event.content_block.name);
           break;
         case 'content_block_delta':
-          if (event.delta?.type === 'text_delta') handlers.onDelta?.({ content: event.delta.text ?? '' });
-          else if (event.delta?.type === 'thinking_delta') handlers.onReasoning?.(event.delta.thinking ?? '');
-          else if (event.delta?.type === 'input_json_delta') handlers.onToolArgs?.(event.index ?? 0, event.delta.partial_json ?? '');
+          if (event.delta?.type === 'text_delta') await handlers.onDelta?.({ content: event.delta.text ?? '' });
+          else if (event.delta?.type === 'thinking_delta') await handlers.onReasoning?.(event.delta.thinking ?? '');
+          else if (event.delta?.type === 'input_json_delta') await handlers.onToolArgs?.(event.index ?? 0, event.delta.partial_json ?? '');
           break;
         case 'message_delta': {
           const stop = event.delta?.stop_reason;
-          handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
+          await handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
           if (usage) usage.completion_tokens = event.usage?.output_tokens ?? usage.completion_tokens;
           break;
         }
         case 'message_stop':
-          handlers.onDone?.();
+          await handlers.onDone?.();
           break;
         case 'error':
           throw new Error(event.error?.message ?? 'Anthropic stream failed');
@@ -103,12 +126,12 @@ export async function pumpUpstream(upstream, protocol, handlers) {
     }
   };
   try {
-    for await (const chunk of upstream.body) consume(decoder.decode(chunk, { stream: true }));
-    consume(decoder.decode());
-    if (buffer.trim()) consume(`${buffer}\n\n`);
+    for await (const chunk of upstream.body) await consume(decoder.decode(chunk, { stream: true }));
+    await consume(decoder.decode());
+    if (buffer.trim()) await consume(`${buffer}\n\n`);
     return { status: 200, usage };
   } catch (error) {
-    return { status: 502, usage, error };
+    return { status: error?.code === 'CLIENT_DISCONNECTED' ? 499 : 502, usage, error };
   }
 }
 
@@ -126,79 +149,79 @@ export class AnthropicWriter {
     this.started = false;
     this.stopped = false;
   }
-  start() {
+  async start() {
     if (this.started) return;
     this.started = true;
-    writeSse(this.res, 'message_start', { type: 'message_start', message: { id: this.id, type: 'message', role: 'assistant', content: [], model: this.model, stop_reason: null, stop_sequence: null, usage: { input_tokens: this.inputTokens, output_tokens: 0 } } });
+    await writeSse(this.res, 'message_start', { type: 'message_start', message: { id: this.id, type: 'message', role: 'assistant', content: [], model: this.model, stop_reason: null, stop_sequence: null, usage: { input_tokens: this.inputTokens, output_tokens: 0 } } });
   }
-  thinking(delta) {
+  async thinking(delta) {
     if (!delta) return;
-    this.start();
-    this.closeText();
+    await this.start();
+    await this.closeText();
     if (!this.thinkingOpen) {
       this.thinkingOpen = true;
-      writeSse(this.res, 'content_block_start', { type: 'content_block_start', index: this.blockIndex, content_block: { type: 'thinking', thinking: '', signature: '' } });
+      await writeSse(this.res, 'content_block_start', { type: 'content_block_start', index: this.blockIndex, content_block: { type: 'thinking', thinking: '', signature: '' } });
       this.blockIndex += 1;
     }
-    writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.blockIndex - 1, delta: { type: 'thinking_delta', thinking: delta } });
+    await writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.blockIndex - 1, delta: { type: 'thinking_delta', thinking: delta } });
   }
-  closeThinking() {
+  async closeThinking() {
     if (!this.thinkingOpen) return;
-    writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.blockIndex - 1 });
+    await writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.blockIndex - 1 });
     this.thinkingOpen = false;
   }
-  text(text) {
+  async text(text) {
     if (!text) return;
-    this.start();
-    this.closeThinking();
+    await this.start();
+    await this.closeThinking();
     if (!this.textOpen) {
       this.textOpen = true;
-      writeSse(this.res, 'content_block_start', { type: 'content_block_start', index: this.blockIndex, content_block: { type: 'text', text: '' } });
+      await writeSse(this.res, 'content_block_start', { type: 'content_block_start', index: this.blockIndex, content_block: { type: 'text', text: '' } });
       this.blockIndex += 1;
     }
-    writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.blockIndex - 1, delta: { type: 'text_delta', text } });
+    await writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.blockIndex - 1, delta: { type: 'text_delta', text } });
   }
-  toolStart(key, id, name) {
-    this.start();
-    this.closeThinking();
-    this.closeText();
+  async toolStart(key, id, name) {
+    await this.start();
+    await this.closeThinking();
+    await this.closeText();
     const index = this.blockIndex++;
     const entry = { index, id, name, args: '', stopped: false };
     this.toolBlocks.set(key, entry);
-    writeSse(this.res, 'content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } });
+    await writeSse(this.res, 'content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } });
   }
-  toolArgs(key, partial) {
+  async toolArgs(key, partial) {
     const block = this.toolBlocks.get(key);
     if (!block || !partial || block.stopped) return;
     block.args += partial;
-    writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: block.index, delta: { type: 'input_json_delta', partial_json: partial } });
+    await writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: block.index, delta: { type: 'input_json_delta', partial_json: partial } });
   }
-  closeText() {
+  async closeText() {
     if (!this.textOpen) return;
-    writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.blockIndex - 1 });
+    await writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.blockIndex - 1 });
     this.textOpen = false;
   }
-  finish(reason, outputTokens) {
+  async finish(reason, outputTokens) {
     if (this.stopped) return;
-    this.start();
-    this.closeThinking();
-    this.closeText();
+    await this.start();
+    await this.closeThinking();
+    await this.closeText();
     const blocks = [...this.toolBlocks.values()].sort((a, b) => a.index - b.index);
     for (const block of blocks) {
       if (block.stopped) continue;
       block.stopped = true;
-      writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: block.index });
+      await writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: block.index });
     }
     const stopReason = reason === 'tool_calls' ? 'tool_use' : reason === 'length' ? 'max_tokens' : reason === 'content_filter' ? 'refusal' : 'end_turn';
-    writeSse(this.res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: outputTokens ?? 0 } });
-    writeSse(this.res, 'message_stop', { type: 'message_stop' });
+    await writeSse(this.res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: outputTokens ?? 0 } });
+    await writeSse(this.res, 'message_stop', { type: 'message_stop' });
     this.stopped = true;
     this.res.end();
   }
-  fail(message) {
+  async fail(message) {
     if (this.stopped) return;
-    this.start();
-    writeSse(this.res, 'error', { type: 'error', error: { type: 'api_error', message } });
+    await this.start();
+    await writeSse(this.res, 'error', { type: 'error', error: { type: 'api_error', message } });
     this.stopped = true;
     this.res.end();
   }
@@ -221,95 +244,95 @@ export class ResponsesWriter {
     this.started = false;
     this.done = false;
   }
-  emit(event, payload) {
-    writeSse(this.res, event.type, { ...payload, type: event.type, sequence_number: this.sequence++ });
+  async emit(event, payload) {
+    await writeSse(this.res, event.type, { ...payload, type: event.type, sequence_number: this.sequence++ });
   }
-  start() {
+  async start() {
     if (this.started) return;
     this.started = true;
-    this.emit({ type: 'response.created' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'in_progress', model: this.model, output: [], parallel_tool_calls: true, tool_choice: 'auto', tools: [] } });
-    this.emit({ type: 'response.in_progress' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'in_progress', model: this.model, output: [], parallel_tool_calls: true, tool_choice: 'auto', tools: [] } });
+    await this.emit({ type: 'response.created' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'in_progress', model: this.model, output: [], parallel_tool_calls: true, tool_choice: 'auto', tools: [] } });
+    await this.emit({ type: 'response.in_progress' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'in_progress', model: this.model, output: [], parallel_tool_calls: true, tool_choice: 'auto', tools: [] } });
   }
-  reasoning(delta) {
+  async reasoning(delta) {
     if (!delta) return;
-    this.start();
+    await this.start();
     if (!this.reasoningItem) {
       this.reasoningItem = { index: this.itemIndex, id: `rs_${this.id.slice(5)}_${this.itemIndex}`, summary: [{ type: 'summary_text', text: '' }] };
       this.itemIndex += 1;
-      this.emit({ type: 'response.output_item.added' }, { output_index: this.reasoningItem.index, item: { id: this.reasoningItem.id, type: 'reasoning', summary: [] } });
-      this.emit({ type: 'response.reasoning_summary_part.added' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, part: { type: 'summary_text', text: '' } });
+      await this.emit({ type: 'response.output_item.added' }, { output_index: this.reasoningItem.index, item: { id: this.reasoningItem.id, type: 'reasoning', summary: [] } });
+      await this.emit({ type: 'response.reasoning_summary_part.added' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, part: { type: 'summary_text', text: '' } });
     }
     this.reasoningBuffer += delta;
-    this.emit({ type: 'response.reasoning_summary_text.delta' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, delta });
+    await this.emit({ type: 'response.reasoning_summary_text.delta' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, delta });
   }
-  text(value) { this.textDelta(value); }
-  textDelta(delta) {
+  async text(value) { await this.textDelta(value); }
+  async textDelta(delta) {
     if (!delta) return;
-    this.start();
-    this.flushReasoning();
+    await this.start();
+    await this.flushReasoning();
     if (!this.textItem) {
       this.textItem = { index: this.itemIndex, id: `msg_${this.id.slice(5)}_${this.itemIndex}`, text: '' };
       this.itemIndex += 1;
       const item = { id: this.textItem.id, type: 'message', status: 'in_progress', role: 'assistant', content: [] };
-      this.emit({ type: 'response.output_item.added' }, { output_index: this.textItem.index, item });
-      this.emit({ type: 'response.content_part.added' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+      await this.emit({ type: 'response.output_item.added' }, { output_index: this.textItem.index, item });
+      await this.emit({ type: 'response.content_part.added' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
     }
     this.textBuffer += delta;
-    this.emit({ type: 'response.output_text.delta' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, delta, logprobs: [] });
+    await this.emit({ type: 'response.output_text.delta' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, delta, logprobs: [] });
   }
-  toolStart(key, callId, name) {
-    this.start();
-    this.flushReasoning();
+  async toolStart(key, callId, name) {
+    await this.start();
+    await this.flushReasoning();
     const index = this.itemIndex;
     this.itemIndex += 1;
     this.tools.set(key, { index, id: `fc_${callId}`, call_id: callId, name, args: '' });
-    this.emit({ type: 'response.output_item.added' }, { output_index: index, item: { id: `fc_${callId}`, type: 'function_call', status: 'in_progress', call_id: callId, name, arguments: '' } });
+    await this.emit({ type: 'response.output_item.added' }, { output_index: index, item: { id: `fc_${callId}`, type: 'function_call', status: 'in_progress', call_id: callId, name, arguments: '' } });
   }
-  toolArgs(key, partial) {
+  async toolArgs(key, partial) {
     const tool = this.tools.get(key);
     if (!tool || !partial) return;
     tool.args += partial;
-    this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: partial });
+    await this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: partial });
   }
-  toolFinal(callId, name, args) {
+  async toolFinal(callId, name, args) {
     // Anthropic upstream reports final tool JSON; synthesize a tool item when deltas were absent.
     for (const tool of this.tools.values()) if (tool.call_id === callId) return;
-    this.toolStart(callId, callId, name);
+    await this.toolStart(callId, callId, name);
     const tool = this.tools.get(callId);
     if (tool) {
       tool.args = args;
-      this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: args });
+      await this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: args });
     }
   }
-  flushReasoning() {
+  async flushReasoning() {
     if (!this.reasoningItem || this.reasoningDone) return;
     this.reasoningDone = true;
     const part = { type: 'summary_text', text: this.reasoningBuffer };
-    this.emit({ type: 'response.reasoning_summary_text.done' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, text: this.reasoningBuffer });
-    this.emit({ type: 'response.reasoning_summary_part.done' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, part });
-    this.emit({ type: 'response.output_item.done' }, { output_index: this.reasoningItem.index, item: { id: this.reasoningItem.id, type: 'reasoning', summary: [part], status: 'completed' } });
+    await this.emit({ type: 'response.reasoning_summary_text.done' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, text: this.reasoningBuffer });
+    await this.emit({ type: 'response.reasoning_summary_part.done' }, { item_id: this.reasoningItem.id, output_index: this.reasoningItem.index, summary_index: 0, part });
+    await this.emit({ type: 'response.output_item.done' }, { output_index: this.reasoningItem.index, item: { id: this.reasoningItem.id, type: 'reasoning', summary: [part], status: 'completed' } });
   }
-  finish(reason, outputTokens, promptTokens) {
+  async finish(reason, outputTokens, promptTokens) {
     if (this.done) return;
-    this.start();
-    this.flushReasoning();
+    await this.start();
+    await this.flushReasoning();
     const output = [];
     if (this.reasoningItem) output.push({ id: this.reasoningItem.id, type: 'reasoning', summary: [{ type: 'summary_text', text: this.reasoningBuffer }], status: 'completed' });
     if (this.textItem) {
       const part = { type: 'output_text', text: this.textBuffer, annotations: [] };
-      this.emit({ type: 'response.output_text.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, text: this.textBuffer, logprobs: [] });
-      this.emit({ type: 'response.content_part.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part });
+      await this.emit({ type: 'response.output_text.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, text: this.textBuffer, logprobs: [] });
+      await this.emit({ type: 'response.content_part.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part });
       output.push({ id: this.textItem.id, type: 'message', status: 'completed', role: 'assistant', content: [part] });
-      this.emit({ type: 'response.output_item.done' }, { output_index: this.textItem.index, item: output[output.length - 1] });
+      await this.emit({ type: 'response.output_item.done' }, { output_index: this.textItem.index, item: output[output.length - 1] });
     }
     for (const tool of [...this.tools.values()].sort((a, b) => a.index - b.index)) {
-      this.emit({ type: 'response.function_call_arguments.done' }, { item_id: tool.id, output_index: tool.index, arguments: tool.args || '{}' });
+      await this.emit({ type: 'response.function_call_arguments.done' }, { item_id: tool.id, output_index: tool.index, arguments: tool.args || '{}' });
       const item = { id: tool.id, type: 'function_call', status: 'completed', call_id: tool.call_id, name: tool.name, arguments: tool.args || '{}' };
       output.push(item);
-      this.emit({ type: 'response.output_item.done' }, { output_index: tool.index, item });
+      await this.emit({ type: 'response.output_item.done' }, { output_index: tool.index, item });
     }
     const status = reason === 'length' ? 'incomplete' : 'completed';
-    this.emit({ type: 'response.completed' }, {
+    await this.emit({ type: 'response.completed' }, {
       response: {
         id: this.id, object: 'response', created_at: this.createdAt, status, model: this.model, output,
         parallel_tool_calls: true, tool_choice: 'auto', tools: [],
@@ -320,10 +343,10 @@ export class ResponsesWriter {
     this.done = true;
     this.res.end();
   }
-  fail(message) {
+  async fail(message) {
     if (this.done) return;
-    this.start();
-    this.emit({ type: 'response.failed' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'failed', model: this.model, output: [], error: { code: 'upstream_error', message } } });
+    await this.start();
+    await this.emit({ type: 'response.failed' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'failed', model: this.model, output: [], error: { code: 'upstream_error', message } } });
     this.done = true;
     this.res.end();
   }

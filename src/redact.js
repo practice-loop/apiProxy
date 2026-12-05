@@ -44,7 +44,7 @@ const BUILTIN_RULES = [
   { id: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,}/g },
   { id: 'id_card', re: /\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01])\d{3}[\dXx]\b/g },
   { id: 'phone', re: /\b1[3-9]\d{9}\b/g },
-  { id: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g },
+  { id: 'email', re: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}(?![A-Za-z0-9.-])/g },
   { id: 'bank_card', re: /\b\d{15,19}\b/g, luhn: true },
   { id: 'ipv4', re: /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g },
   { id: 'password_field', re: /"(?:password|passwd|secret|api_?key|access_?token|private_?key)"\s*:\s*"(?:[^"\\]|\\.){4,}"/gi }
