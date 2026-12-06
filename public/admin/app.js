@@ -153,12 +153,12 @@ function renderRoutes() {
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">路由示例</div><div class="panel-subtitle"><span class="code-inline">public-model → channel/model-id</span>。多个渠道可共用一个公开别名，例如 <span class="code-inline">fast-model → Provider A/model-x</span> 与 <span class="code-inline">fast-model → Provider B/model-y</span>，然后按权重分发。</div></div>`;
 }
 function renderKeys() {
-  const action = '<button class="button button-secondary" data-action="bulk-revoke-keys">批量吊销</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
+  const action = '<button class="button button-secondary" data-action="bulk-delete-keys">批量删除</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
   const items = filteredItems('keys');
   const page = currentPage('keys', items.length);
-  const rows = items.slice(page.start, page.start + page.size).map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">全部模型</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `${key.has_secret ? `<button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button>` : '<span class="muted">旧密钥</span>'}<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
-  return `${heading('访问密钥', '创建独立客户端密钥，可限制可调用的公开模型。', action)}
-    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>密钥仅能调用已启用路由模型；支持随时重复复制。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
+  const rows = items.slice(page.start, page.start + page.size).map((key) => `<tr><td><input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}"></td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models"><span class="muted">全部已启用路由模型</span></td><td>${badge(true, '有效', '已删除')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions"><button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button><button class="action-button danger" data-action="delete-key" data-id="${esc(key.id)}">删除</button></div></td></tr>`).join('');
+  return `${heading('访问密钥', '密钥自动覆盖全部已启用的模型路由；支持重复复制和直接删除。', action)}
+    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>所有密钥可访问全部已启用路由；新增路由即时生效。删除后密钥立即失效并从列表移除。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
         ${state.keys.length ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${pager('keys', items.length)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">客户端 Base URL</div><div class="panel-subtitle"><span class="code-inline">http://你的网关地址/v1</span> · 端点：<span class="code-inline">/chat/completions</span> 和 <span class="code-inline">/models</span></div></div>`;
 }
@@ -200,12 +200,17 @@ function openModal(title, eyebrow, body, onSubmit) {
   modalBody.querySelector('[autofocus]')?.focus();
 }
 function closeModal() { modalBackdrop.classList.add('hidden'); modalBody.innerHTML = ''; }
+function withApiVersion(value, protocol = 'responses') {
+  const base = String(value).replace(/\/+$/, '');
+  if (protocol === 'raw' || !base) return base;
+  return /\/v1$/i.test(base) ? `${base.slice(0, -2)}v1` : `${base}/v1`;
+}
 function upstreamForm(item = null) {
   const editing = Boolean(item);
   openModal(editing ? '编辑上游渠道' : '添加上游渠道', 'UPSTREAM PROVIDER', `<form class="form-grid">
     <label class="field"><span class="field-label">渠道名称</span><input name="name" required maxlength="120" value="${esc(item?.name)}" placeholder="例如：Provider A" autofocus></label>
     <label class="field"><span class="field-label">渠道协议</span><select name="protocol"><option value="responses" ${(item?.protocol ?? 'responses') === 'responses' ? 'selected' : ''}>OpenAI Responses API</option><option value="openai" ${item?.protocol === 'openai' ? 'selected' : ''}>OpenAI Chat Completions API</option><option value="anthropic" ${item?.protocol === 'anthropic' ? 'selected' : ''}>Anthropic Messages API</option><option value="raw" ${item?.protocol === 'raw' ? 'selected' : ''}>Raw 透传（任意 OpenAI 兼容上游）</option></select><span class="field-hint">Responses 发送到 /responses；OpenAI 发送到 /chat/completions；Anthropic 发送到 /v1/messages；Raw 按客户端原始路径透传，请求体除 model 外一字不改，新上游零适配。</span></label>
-    <label class="field"><span class="field-label">API Base URL</span><input name="base_url" type="url" required value="${esc(item?.base_url)}" placeholder="https://api.example.com/v1"><span class="field-hint">OpenAI/Responses 填入带 /v1 的 API base URL；Anthropic 可填 https://api.anthropic.com 或 https://api.anthropic.com/v1。仅支持 HTTPS；本地回环地址可用 HTTP。</span></label>
+    <label class="field"><span class="field-label">API Base URL</span><input name="base_url" type="url" required value="${esc(item?.base_url)}" placeholder="https://api.example.com/v1"><span class="field-hint" id="base-url-hint">非 Raw 协议会自动识别并补齐末尾 /v1；已有 /v1 保持不变。Anthropic 的 /v1/messages 由网关自动拼接。</span></label>
     <label class="field"><span class="field-label">模型列表（可选，逗号或换行分隔）</span><textarea name="models" placeholder="留空则保存后自动请求上游 /models">${esc(item?.models_hint ?? '')}</textarea><span class="field-hint">上游没有 /models 时，把模型 ID 粘进来，保存后会直接批量生成路由。</span></label>
     <label class="field"><span class="field-label">上游 API Key ${editing ? '（留空保持不变）' : ''}</span><input name="api_key" type="password" autocomplete="new-password" ${editing ? '' : 'required'} placeholder="${editing ? '••••••••••••••（已加密保存）' : 'sk-…'}"><span class="field-hint">凭据加密保存，不会在列表或编辑表单中回显。</span></label>
     <label class="check-row"><input type="checkbox" name="enabled" ${item?.enabled !== false ? 'checked' : ''}> 启用此上游参与路由</label>
@@ -242,6 +247,23 @@ function upstreamForm(item = null) {
       toast(`上游已保存，但刷新失败：${error.message}`, 'error');
     }
   });
+  const baseUrlInput = modalBody.querySelector('[name="base_url"]');
+  const protocolInput = modalBody.querySelector('[name="protocol"]');
+  const baseUrlHint = modalBody.querySelector('#base-url-hint');
+  const updateBaseUrlHint = () => {
+    try {
+      const parsed = new URL(baseUrlInput.value.trim());
+      const normalized = withApiVersion(parsed.toString(), protocolInput.value).replace(/\/$/, '');
+      baseUrlHint.textContent = protocolInput.value === 'raw'
+        ? `Raw 保留输入路径，不自动添加 /v1。当前 Base URL：${normalized}`
+        : `保存时自动识别 /v1：${normalized}（已有 /v1 不会重复添加）`;
+    } catch {
+      baseUrlHint.textContent = protocolInput.value === 'raw' ? 'Raw 保留输入路径，不自动添加 /v1。' : '非 Raw 协议会自动识别并补齐末尾 /v1。';
+    }
+  };
+  baseUrlInput.addEventListener('input', updateBaseUrlHint);
+  protocolInput.addEventListener('change', updateBaseUrlHint);
+  updateBaseUrlHint();
 }
 function routeForm(route = null) {
   if (!state.upstreams.length) { toast('请先添加至少一个上游渠道', 'error'); state.page = 'upstreams'; renderPage(); return; }
@@ -310,14 +332,14 @@ async function importSelectedModels(upstream) {
 }
 function showCreatedKeys(keys) {
   const text = keys.map((key) => `${key.name}\t${key.token}`).join('\n');
-  openModal('密钥已生成', 'COPY NOW', `<div class="secret-box"><strong>请立即复制并妥善保存</strong><textarea class="secret-value" id="created-token" readonly rows="${Math.min(keys.length, 12)}">${esc(text)}</textarea><div class="secret-note">共 ${keys.length} 把。完整值只显示本次；关闭窗口后数据库只保留摘要。</div></div><div class="form-actions" style="margin-top:15px"><button type="button" class="button button-secondary" data-close>关闭</button><button type="button" class="button button-primary" id="copy-token">复制全部</button></div>`, null);
+  openModal('密钥已生成', 'COPY NOW', `<div class="secret-box"><strong>完整密钥可在列表中重复复制</strong><textarea class="secret-value" id="created-token" readonly rows="${Math.min(keys.length, 12)}">${esc(text)}</textarea><div class="secret-note">共 ${keys.length} 把。可随时从访问密钥列表重复复制。</div></div><div class="form-actions" style="margin-top:15px"><button type="button" class="button button-secondary" data-close>关闭</button><button type="button" class="button button-primary" id="copy-token">复制全部</button></div>`, null);
   document.querySelector('#copy-token')?.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(text); toast('已复制全部密钥'); }
     catch { toast('剪贴板权限不可用，请手动选择并复制', 'error'); }
   });
 }
 function showCreatedKey(token) {
-  openModal('密钥已生成', 'COPY NOW', `<div class="secret-box"><strong>请立即复制并妥善保存</strong><code class="secret-value" id="created-token">${esc(token)}</code><div class="secret-note">完整值只显示本次。关闭窗口后，网关只保留密钥摘要；遗失时请吊销并重新生成。</div></div><div class="form-actions" style="margin-top:15px"><button type="button" class="button button-secondary" data-close>关闭</button><button type="button" class="button button-primary" id="copy-token">复制密钥</button></div>`, null);
+  openModal('密钥已生成', 'COPY NOW', `<div class="secret-box"><strong>完整密钥可在列表中重复复制</strong><code class="secret-value" id="created-token">${esc(token)}</code><div class="secret-note">创建后可在访问密钥列表重复复制；删除密钥会立即使其失效。</div></div><div class="form-actions" style="margin-top:15px"><button type="button" class="button button-secondary" data-close>关闭</button><button type="button" class="button button-primary" id="copy-token">复制密钥</button></div>`, null);
   document.querySelector('#copy-token')?.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(token); toast('已复制到剪贴板'); }
     catch { toast('剪贴板权限不可用，请手动选择并复制', 'error'); }
@@ -391,18 +413,18 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     if (action === 'edit-route' && route) routeForm(route);
     if (action === 'delete-route' && route) await removeItem(`/routes/${encodeURIComponent(id)}`, `删除模型路由“${route.public_model}”`, '模型路由已删除');
     if (action === 'add-key') keyForm();
-    if (action === 'revoke-key' && key) await removeItem(`/keys/${encodeURIComponent(id)}`, `吊销密钥“${key.name}”`, '访问密钥已吊销');
+    if (action === 'delete-key' && key) await removeItem(`/keys/${encodeURIComponent(id)}`, `删除密钥“${key.name}”`, '访问密钥已删除');
     if (action === 'copy-key' && key) {
       const result = await api(`/keys/${encodeURIComponent(id)}/copy`, { method: 'POST' });
-      try { await navigator.clipboard.writeText(result.token); toast(`已复制密钥“${key.name}”`); }
+      try { await navigator.clipboard.writeText(result.token); toast(result.rotated ? `已为旧密钥“${key.name}”生成新 token 并复制，原 token 已失效` : `已复制密钥“${key.name}”`); }
       catch { showCreatedKeys([{ name: key.name, token: result.token }]); }
     }
-    if (action === 'bulk-revoke-keys') {
+    if (action === 'bulk-delete-keys') {
       const ids = [...document.querySelectorAll('[data-key-select]:checked')].map((input) => input.value);
-      if (!ids.length) { toast('先勾选要吊销的密钥', 'error'); return; }
-      if (!window.confirm(`确定批量吊销 ${ids.length} 把密钥？`)) return;
-      const result = await api('/keys/bulk/revoke', { method: 'POST', body: JSON.stringify({ ids }) });
-      await refreshData(); toast(`已吊销 ${result.revoked} 把密钥`);
+      if (!ids.length) { toast('先勾选要删除的密钥', 'error'); return; }
+      if (!window.confirm(`确定直接删除 ${ids.length} 把密钥？删除后密钥立即失效且无法恢复。`)) return;
+      const result = await api('/keys/bulk/delete', { method: 'POST', body: JSON.stringify({ ids }) });
+      await refreshData(); toast(`已删除 ${result.deleted} 把密钥`);
     }
     if (action === 'bulk-routes') {
       const ids = [...document.querySelectorAll('[data-route-select]:checked')].map((input) => input.value);

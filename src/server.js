@@ -53,13 +53,18 @@ function makeSignal(res) {
   const onClose = () => { if (!res.writableEnded) controller.abort(new Error('Client disconnected')); }; res.once('close', onClose);
   return { signal: controller.signal, cleanup: () => { clearTimeout(timeout); res.off('close', onClose); } };
 }
-function normalizeBaseUrl(value) {
+function withApiVersion(value, protocol = 'responses') {
+  const base = String(value).replace(/\/+$/, '');
+  if (protocol === 'raw') return base;
+  return /\/v1$/i.test(base) ? `${base.slice(0, -2)}v1` : `${base}/v1`;
+}
+function normalizeBaseUrl(value, protocol = 'responses') {
   if (typeof value !== 'string' || value.length > 2048) throw apiError(400, 'base_url must be a valid URL', 'invalid_base_url');
   let url; try { url = new URL(value.trim()); } catch { throw apiError(400, 'base_url must be a valid URL', 'invalid_base_url'); }
   const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
   if (url.protocol !== 'https:' && !localHttp) throw apiError(400, 'Upstream URLs must use HTTPS; HTTP is accepted for loopback development only', 'invalid_base_url');
   if (url.username || url.password || url.search || url.hash) throw apiError(400, 'base_url must not contain credentials, query parameters, or fragments', 'invalid_base_url');
-  return url.toString().replace(/\/+$/, '');
+  return withApiVersion(url.toString(), protocol);
 }
 function headersFor(route, apiKey, requestId, accept, inbound) {
   const built = buildUpstreamHeaders({
@@ -87,9 +92,9 @@ function upstreamKey(route) {
   return key;
 }
 function endpointFor(route, clientPath = '/responses') {
-  const base = route.upstream_base_url.replace(/\/+$/, '');
+  const base = withApiVersion(route.upstream_base_url, route.protocol);
   if (route.protocol === 'raw') return `${base}${clientPath}`;
-  if (route.protocol === 'anthropic') return `${base.endsWith('/v1') ? base : `${base}/v1`}/messages`;
+  if (route.protocol === 'anthropic') return `${base}/messages`;
   return `${base}${route.protocol === 'openai' ? '/chat/completions' : '/responses'}`;
 }
 function makeProviderRequest(route, input, clientPath = '/responses') {
@@ -110,9 +115,8 @@ function apiKeyIdentity(req) {
   const row = store.getApiKeyByPrefix(match[1]);
   if (!row || !row.enabled || !constantHashMatches(token, row.secret_hash)) return null;
   store.touchApiKey(row.id);
-  // No stored restriction means unrestricted: the key follows every currently enabled route, including future ones.
-  const allowedModels = row.allowed_models ? JSON.parse(row.allowed_models).filter((model) => routedModels.includes(model)) : routedModels;
-  return { prefix: row.prefix, allowedModels, legacyModels: [] };
+  // Every client key follows the live enabled route set; legacy ACL values are intentionally ignored.
+  return { prefix: row.prefix, allowedModels: routedModels, legacyModels: [] };
 }
 function recordRequest(data) { try { store.recordRequest(data); } catch (error) { console.error(`request log write failed (${data.requestId}): ${error.message}`); } }
 function requireObject(body) { if (!body || typeof body !== 'object' || Array.isArray(body)) throw apiError(400, 'Request body must be a JSON object', 'invalid_body'); return body; }
@@ -120,19 +124,6 @@ function validateName(value, label) { if (typeof value !== 'string' || !value.tr
 function validateModel(value, label) { if (typeof value !== 'string' || !value.trim() || value.trim().length > 160 || /[\u0000-\u001f]/.test(value)) throw apiError(400, `${label} must contain 1–160 printable characters`, 'invalid_model'); return value.trim(); }
 function parseEnabled(value, fallback = true) { if (value === undefined) return fallback; if (typeof value !== 'boolean') throw apiError(400, 'enabled must be a boolean', 'invalid_field'); return value; }
 function parseWeight(value, fallback = 1) { const weight = value === undefined ? fallback : Number(value); if (!Number.isInteger(weight) || weight < 1 || weight > 1000) throw apiError(400, 'weight must be an integer between 1 and 1000', 'invalid_weight'); return weight; }
-function parseAllowedModels(value) {
-  // Omitted, null or blank means unrestricted; an explicitly empty list is a mistake worth reporting.
-  if (value === undefined || value === null || value === '') return null;
-  if (Array.isArray(value) && value.length === 0) throw apiError(400, 'models must contain at least one model when provided', 'invalid_models');
-  const models = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null;
-  if (!models || models.length > 100) throw apiError(400, 'models must be an array or comma-separated string', 'invalid_models');
-  const named = models.filter((model) => typeof model === 'string' && model.trim());
-  if (!named.length) throw apiError(400, 'models must contain at least one model when provided', 'invalid_models');
-  const unique = [...new Set(named.map((model) => validateModel(model, 'model')))];
-  const unrouted = unique.filter((model) => !store.hasRoutedModel(model));
-  if (unrouted.length) throw apiError(400, `Models without an enabled route: ${unrouted.join(', ')}`, 'model_not_routed');
-  return unique;
-}
 function matchesAdminPassword(password) {
   if (!adminPassword) return safeEqual(password, config.adminKey) && Boolean(config.adminKey);
   const digest = hashApiKey(password);
@@ -510,9 +501,10 @@ function parseJsonColumn(value) {
   try { const parsed = JSON.parse(value); return parsed && typeof parsed === 'object' ? parsed : null; } catch { return null; }
 }
 function parseUpstreamInput(body, existing = null) {
-  body = requireObject(body); const name = validateName(body.name, 'name'); const baseUrl = normalizeBaseUrl(body.base_url);
+  body = requireObject(body); const name = validateName(body.name, 'name');
   const protocol = body.protocol ?? existing?.protocol ?? 'responses';
   if (!['responses', 'openai', 'anthropic', 'raw'].includes(protocol)) throw apiError(400, 'protocol must be responses, openai, anthropic, or raw', 'invalid_protocol');
+  const baseUrl = normalizeBaseUrl(body.base_url, protocol);
   const key = typeof body.api_key === 'string' ? body.api_key.trim() : '';
   if (!existing && !key) throw apiError(400, 'api_key is required when creating an upstream', 'api_key_required');
   const autoRoute = body.auto_route === undefined ? (existing ? Boolean(existing.auto_route ?? 1) : true) : parseEnabled(body.auto_route);
@@ -539,9 +531,9 @@ function parseRouteInput(body) {
 }
 async function fetchUpstreamModels(upstream) {
   const protocol = upstream.protocol ?? 'responses';
-  const base = String(upstream.base_url).replace(/\/+$/, '');
+  const base = withApiVersion(String(upstream.base_url), protocol);
   if (protocol === 'raw') throw apiError(400, 'Raw upstream has no standard model discovery endpoint; provide model IDs explicitly', 'model_discovery_unsupported');
-  const endpoint = protocol === 'anthropic' ? `${base.endsWith('/v1') ? base : `${base}/v1`}/models` : `${base}/models`;
+  const endpoint = `${base}/models`;
   let key;
   try { key = upstream.legacy_api_key ?? secretBox.decrypt(upstream.api_key_enc); }
   catch (error) { throw apiError(503, error.message, error.code ?? 'credential_unavailable'); }
@@ -696,9 +688,9 @@ async function handleAdminApi(req, res, url) {
     if (route && req.method === 'DELETE') { if (!store.deleteRoute(route[1])) throw apiError(404, 'Route not found', 'route_not_found'); return json(res, 200, { deleted: true }); }
     if (path === '/keys' && req.method === 'GET') return json(res, 200, listPage(store.listApiKeys(), url));
     if (path === '/keys' && req.method === 'POST') {
-      const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
+      const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name');
       const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels }); return json(res, 201, { ...item, token });
+      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token) }); return json(res, 201, { ...item, token });
     }
     if (path === '/keys/bulk' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536));
@@ -706,30 +698,37 @@ async function handleAdminApi(req, res, url) {
       const created = body.keys.map((entry) => {
         const item = requireObject(entry);
         const name = validateName(item.name, 'name');
-        const allowedModels = parseAllowedModels(item.models);
         const prefix = randomBytes(6).toString('hex');
         const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels, token };
+        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), token };
       });
       store.createApiKeys(created);
       const rows = new Map(store.listApiKeys().map((row) => [row.prefix, row]));
       return json(res, 201, { data: created.map(({ prefix, token }) => ({ ...rows.get(prefix), token })) });
     }
-    if (path === '/keys/bulk/revoke' && req.method === 'POST') {
+    if (['/keys/bulk/delete', '/keys/bulk/revoke'].includes(path) && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536));
       if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string')) throw apiError(400, 'ids must contain 1–500 key IDs', 'invalid_ids');
-      return json(res, 200, { revoked: store.disableApiKeys([...new Set(body.ids)]) });
+      return json(res, 200, { deleted: store.deleteApiKeys([...new Set(body.ids)]) });
     }
     const keyCopy = path.match(/^\/keys\/([\w-]+)\/copy$/);
     if (keyCopy && req.method === 'POST') {
       const key = store.getApiKeyById(keyCopy[1]);
-      if (!key || !key.enabled) throw apiError(404, 'Active API key not found', 'api_key_not_found');
-      if (!key.secret_enc) throw apiError(409, 'This key predates repeatable copying; revoke and create a replacement key', 'key_secret_unavailable');
-      try { return json(res, 200, { token: secretBox.decrypt(key.secret_enc) }); }
+      if (!key) throw apiError(404, 'Active API key not found', 'api_key_not_found');
+      if (!key.secret_enc) {
+        const token = `gw_${key.prefix}.${randomBytes(32).toString('base64url')}`;
+        const saved = store.saveApiKeySecret(key.id, hashApiKey(token), secretBox.encrypt(token));
+        if (saved) return json(res, 200, { token, rotated: true });
+        const refreshed = store.getApiKeyById(key.id);
+        if (!refreshed || !refreshed.enabled || !refreshed.secret_enc) throw apiError(409, 'API key changed while copying; retry the copy action', 'key_copy_conflict');
+        try { return json(res, 200, { token: secretBox.decrypt(refreshed.secret_enc), rotated: false }); }
+        catch (error) { throw apiError(503, error.message, error.code ?? 'credential_unavailable'); }
+      }
+      try { return json(res, 200, { token: secretBox.decrypt(key.secret_enc), rotated: false }); }
       catch (error) { throw apiError(503, error.message, error.code ?? 'credential_unavailable'); }
     }
     const apiKey = path.match(/^\/keys\/([\w-]+)$/);
-    if (apiKey && req.method === 'DELETE') { if (!store.disableApiKey(apiKey[1])) throw apiError(404, 'Active API key not found', 'api_key_not_found'); return json(res, 200, { revoked: true }); }
+    if (apiKey && req.method === 'DELETE') { if (!store.deleteApiKey(apiKey[1])) throw apiError(404, 'API key not found', 'api_key_not_found'); return json(res, 200, { deleted: true }); }
     throw apiError(404, 'Admin API route not found', 'not_found');
   } catch (error) { return adminError(res, error); }
 }

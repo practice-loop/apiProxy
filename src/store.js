@@ -306,18 +306,18 @@ export const store = {
   isDiscoveredAnywhere(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));
   },
-  createApiKey({ id, prefix, name, secretHash, secretEnc = null, allowedModels }) {
+  createApiKey({ id, prefix, name, secretHash, secretEnc = null }) {
     db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`).run(id, prefix, name, secretHash, secretEnc, allowedModels ? JSON.stringify(allowedModels) : null, Date.now());
+      VALUES (?, ?, ?, ?, ?, NULL, 1, ?)`).run(id, prefix, name, secretHash, secretEnc, Date.now());
     return this.listApiKeys().find((row) => row.prefix === prefix);
   },
   createApiKeys(items) {
     const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`);
+      VALUES (?, ?, ?, ?, ?, NULL, 1, ?)`);
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
-      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.secretEnc, item.allowedModels ? JSON.stringify(item.allowedModels) : null, now);
+      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.secretEnc, now);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
@@ -331,20 +331,23 @@ export const store = {
     return db.prepare('SELECT * FROM api_keys WHERE id=?').get(id) ?? null;
   },
   listApiKeys() {
-    return db.prepare('SELECT id, prefix, name, secret_enc, allowed_models, enabled, created_at, last_used_at FROM api_keys ORDER BY created_at DESC')
+    return db.prepare('SELECT id, prefix, name, secret_enc, enabled, created_at, last_used_at FROM api_keys WHERE enabled=1 ORDER BY created_at DESC')
       .all().map((row) => ({
         id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc),
-        allowed_models: row.allowed_models ? JSON.parse(row.allowed_models) : null,
-        enabled: Boolean(row.enabled), created_at: row.created_at, last_used_at: row.last_used_at
+        allowed_models: null,
+        enabled: true, created_at: row.created_at, last_used_at: row.last_used_at
       }));
   },
-  disableApiKey(id) {
-    return db.prepare('UPDATE api_keys SET enabled=0 WHERE id=? AND enabled=1').run(id).changes > 0;
+  saveApiKeySecret(id, secretHash, secretEnc) {
+    return db.prepare('UPDATE api_keys SET secret_hash=?, secret_enc=? WHERE id=? AND enabled=1 AND secret_enc IS NULL').run(secretHash, secretEnc, id).changes > 0;
   },
-  disableApiKeys(ids) {
+  deleteApiKey(id) {
+    return db.prepare('DELETE FROM api_keys WHERE id=?').run(id).changes > 0;
+  },
+  deleteApiKeys(ids) {
     if (!ids.length) return 0;
     const placeholders = ids.map(() => '?').join(',');
-    return db.prepare(`UPDATE api_keys SET enabled=0 WHERE enabled=1 AND id IN (${placeholders})`).run(...ids).changes;
+    return db.prepare(`DELETE FROM api_keys WHERE id IN (${placeholders})`).run(...ids).changes;
   },
   touchApiKey(id) {
     // Buffered: one UPDATE per key per flush window instead of one write per request.

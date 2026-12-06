@@ -32,7 +32,7 @@ async function adminFetch(base, adminKey, path, options = {}) {
   });
 }
 
-test('control plane manages encrypted upstreams, weighted routes and scoped client keys', async (t) => {
+test('control plane manages encrypted upstreams, weighted routes and all-model client keys', async (t) => {
   const seen = [];
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
@@ -144,6 +144,7 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const adminScript = await fetch(`${gatewayUrl}/admin/app.js`);
   assert.equal(adminScript.status, 200);
   assert.match(adminScript.headers.get('content-type'), /javascript/);
+  assert.match(await adminScript.text(), /自动识别并补齐末尾 \/v1/);
   assert.equal((await fetch(`${gatewayUrl}/admin/api/overview`)).status, 401);
   const rejected = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
   assert.equal(rejected.status, 401);
@@ -163,10 +164,14 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
     return created;
   }
   const channelA = await addUpstream('Provider A', 'channel-a-secret');
+  assert.equal(channelA.base_url, `http://127.0.0.1:${upstreamPort}/v1`);
   const channelB = await addUpstream('Provider B', 'channel-b-secret');
-  const openaiChannel = await addUpstream('OpenAI Native', 'openai-native-secret', 'openai', `http://127.0.0.1:${upstreamPort}/v1`, 'codex');
+  const openaiChannel = await addUpstream('OpenAI Native', 'openai-native-secret', 'openai', `http://127.0.0.1:${upstreamPort}`, 'codex');
+  assert.equal(openaiChannel.base_url, `http://127.0.0.1:${upstreamPort}/v1`);
   const anthropicChannel = await addUpstream('Anthropic Native', 'anthropic-native-secret', 'anthropic', `http://127.0.0.1:${upstreamPort}`, 'claude-code');
+  assert.equal(anthropicChannel.base_url, `http://127.0.0.1:${upstreamPort}/v1`);
   const rawChannel = await addUpstream('Raw Native', 'raw-native-secret', 'raw');
+  assert.equal(rawChannel.base_url, `http://127.0.0.1:${upstreamPort}/v1`);
 
   const discovered = await adminFetch(gatewayUrl, adminKey, `/upstreams/${encodeURIComponent(openaiChannel.id)}/discover`, { method: 'POST' });
   assert.equal(discovered.status, 200);
@@ -217,15 +222,21 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   });
   assert.equal(keyResponse.status, 201);
   const clientKey = await keyResponse.json();
+  assert.equal(clientKey.allowed_models, null);
   assert.match(clientKey.token, /^gw_[a-f0-9]{12}\.[A-Za-z0-9_-]{43}$/);
   assert.equal('secret_hash' in clientKey, false);
   const copyKey = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' });
   assert.equal(copyKey.status, 200);
   assert.equal((await copyKey.json()).token, clientKey.token);
+  const copyKeyAgain = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' });
+  assert.equal(copyKeyAgain.status, 200);
+  assert.equal((await copyKeyAgain.json()).token, clientKey.token);
   const keyDisk = new DatabaseSync(join(tempDir, 'gateway.db'));
   const storedHash = keyDisk.prepare('SELECT secret_hash FROM api_keys WHERE id=?').get(clientKey.id).secret_hash;
   assert.notEqual(storedHash, clientKey.token);
   assert.match(storedHash, /^[a-f0-9]{64}$/);
+  // Simulate a pre-upgrade, model-scoped key: runtime auth still grants all enabled routes.
+  keyDisk.prepare('UPDATE api_keys SET allowed_models=? WHERE id=?').run(JSON.stringify(['shared-model']), clientKey.id);
   keyDisk.close();
   const bulkKeysResponse = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
     method: 'POST', body: JSON.stringify({ keys: [
@@ -240,20 +251,46 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const copiedBulkKey = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(bulkKeys.data[0].id)}/copy`, { method: 'POST' });
   assert.equal(copiedBulkKey.status, 200);
   assert.equal((await copiedBulkKey.json()).token, bulkKeys.data[0].token);
-  const invalidBulkKey = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
-    method: 'POST', body: JSON.stringify({ keys: [{ name: 'invalid', models: ['claude-haiku'] }] })
+  const unselectedBulkKey = await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
+    method: 'POST', body: JSON.stringify({ keys: [{ name: 'no-model-selection', models: ['not-configured-model'] }] })
   });
-  assert.equal(invalidBulkKey.status, 400);
-  const bulkRevoke = await adminFetch(gatewayUrl, adminKey, '/keys/bulk/revoke', {
+  assert.equal(unselectedBulkKey.status, 201);
+  const unselectedBulkBody = await unselectedBulkKey.json();
+  assert.equal(unselectedBulkBody.data[0].allowed_models, null);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(unselectedBulkBody.data[0].id)}`, { method: 'DELETE' })).status, 200);
+  const legacyHidden = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'legacy-hidden' }) });
+  assert.equal(legacyHidden.status, 201);
+  const legacyHiddenKey = await legacyHidden.json();
+  const hideDisk = new DatabaseSync(join(tempDir, 'gateway.db'));
+  hideDisk.prepare('UPDATE api_keys SET secret_enc=NULL WHERE id=?').run(legacyHiddenKey.id);
+  hideDisk.close();
+  const legacyCopy = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(legacyHiddenKey.id)}/copy`, { method: 'POST' });
+  assert.equal(legacyCopy.status, 200);
+  const reissued = await legacyCopy.json();
+  assert.equal(reissued.rotated, true);
+  assert.notEqual(reissued.token, legacyHiddenKey.token);
+  const legacyCopyAgain = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(legacyHiddenKey.id)}/copy`, { method: 'POST' });
+  assert.equal((await legacyCopyAgain.json()).token, reissued.token);
+  assert.equal((await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${legacyHiddenKey.token}` } })).status, 401);
+  assert.equal((await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${reissued.token}` } })).status, 200);
+  const keysVisible = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
+  assert.equal(keysVisible.data.some((item) => item.id === legacyHiddenKey.id), true);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(legacyHiddenKey.id)}`, { method: 'DELETE' })).status, 200);
+  const purgeDisk = new DatabaseSync(join(tempDir, 'gateway.db'));
+  assert.equal(purgeDisk.prepare('SELECT id FROM api_keys WHERE id=?').get(legacyHiddenKey.id), undefined);
+  purgeDisk.close();
+  const bulkDelete = await adminFetch(gatewayUrl, adminKey, '/keys/bulk/delete', {
     method: 'POST', body: JSON.stringify({ ids: bulkKeys.data.map((key) => key.id) })
   });
-  assert.equal(bulkRevoke.status, 200);
-  assert.equal((await bulkRevoke.json()).revoked, 2);
+  assert.equal(bulkDelete.status, 200);
+  assert.equal((await bulkDelete.json()).deleted, 2);
+  const listedKeys = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
+  assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'shared-model']);
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
 
-  // A key created without an explicit model selection is unrestricted and follows the live route table.
-  const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models' }) });
+  // A key created without model selection follows every current and future enabled route.
+  const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models', models: [] }) });
   assert.equal(unrestrictedResponse.status, 201);
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
@@ -262,12 +299,9 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
   assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
-  const scopedStillScoped = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
-  assert.equal(scopedStillScoped.data.some((model) => model.id === 'later-model'), false);
+  const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
+  assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
-  const emptySelection = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'empty', models: [] }) });
-  assert.equal(emptySelection.status, 400);
-  assert.equal((await emptySelection.json()).error.code, 'invalid_models');
   const bulkUnrestricted = await (await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
     method: 'POST', body: JSON.stringify({ keys: [{ name: 'bulk-unrestricted' }] })
   })).json();
@@ -468,8 +502,12 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   assert.equal(stats.requests_24h >= 8, true);
   assert.equal(stats.recent.some((row) => row.public_model === 'shared-model'), true);
 
-  const revoke = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}`, { method: 'DELETE' });
-  assert.equal(revoke.status, 200);
+  const deleted = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}`, { method: 'DELETE' });
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).deleted, true);
+  const listedAfterDelete = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
+  assert.equal(listedAfterDelete.data.some((key) => key.id === clientKey.id), false);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' })).status, 404);
   const revokedCall = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.equal(revokedCall.status, 401);
 });

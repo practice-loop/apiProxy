@@ -58,13 +58,13 @@ taskkill /PID <pid> /F
 
 - **视觉主题**：深色靛蓝渐层、玻璃质感面板、青紫数据图表、状态光效与轻量入场动画；支持窄屏布局、键盘焦点与减少动态效果设置。
 - **总览**：24 小时逐小时趋势、成功率、平均耗时、状态分类、渠道/模型排行、输入/输出 token 和分页请求日志。
-- **上游渠道**：选择协议、base URL、API key 和启用状态；key 使用 AES-256-GCM 加密保存，管理界面不回显。
+- **上游渠道**：选择协议、base URL、API key 和启用状态；Responses、OpenAI、Anthropic 自动识别并补齐末尾 `/v1`，Raw 保留输入路径；key 使用 AES-256-GCM 加密保存，管理界面不回显。
 - **客户端指纹伪装**：每渠道可选 Codex / Claude Code / Cursor / Cline / pi 等 19 种档位，或透传当前客户端；同步伪装 TLS 与 HTTP/2 握手特征。
 - **自动路由（默认开启）**：客户端请求的模型名未配置路由时，直接透传到开启了自动路由的渠道，模型名原样作为上游模型 ID，无需任何逐条配置。
 - **模型自动发现**：保存渠道后自动请求上游 `/models`（Anthropic 走 `/v1/models`）并缓存，`/v1/models` 直接列出这些模型，客户端立刻可见可调。
 - **一键导入（可选）**：需要改别名或固定权重时才用“导入全部”批量生成显式路由；上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
 - **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
-- **访问密钥**：填写名称即可批量生成 `gw_...` key，默认对全部已启用路由可用，新增路由自动生效；需要收紧时可在 API 里传 `models` 指定 ACL。支持重复复制、即时吊销、分页与搜索。
+- **访问密钥**：填写名称即可批量生成 `gw_...` key，自动访问全部已启用模型路由；新路由即时生效。支持重复复制，旧密钥首次复制时自动换发并使旧 token 失效；删除后立即失效并从列表移除。
 - **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥；默认滚动保留 30 天，支持按三字符以上内容快速检索。
 - **管理设置**：修改至少 6 位的管理员密码，随机盐和 scrypt 哈希存入 SQLite，重启后保留。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
@@ -85,7 +85,7 @@ taskkill /PID <pid> /F
 
 ## 渠道协议与映射
 
-- `/v1/models` 列出启用的显式路由；有模型 ACL 的 key 只看到 ACL 内的模型，未指定 ACL 的 key 看到全部路由。
+- `/v1/models` 列出当前启用的显式模型路由；旧密钥也会动态获取全部启用路由，不再应用历史模型 ACL。
 - Raw 渠道保留 Chat、Responses、Anthropic 入站请求体与对应路径；响应状态码、内容类型和字节流直接透传。
 
 | 控制台协议 | 上游端点 | 上游鉴权 | 转换行为 |
@@ -94,7 +94,7 @@ taskkill /PID <pid> /F
 | OpenAI Chat Completions API | `${base_url}/chat/completions` | `Authorization: Bearer` | 保持 Chat 请求/响应字段，改写上游 model；同步流式 chunk 并隐藏上游 model ID |
 | Anthropic Messages API | `${base_url}/v1/messages` | `x-api-key` + `anthropic-version: 2023-06-01` | Chat roles/content/tools/tool results 映射为 Anthropic Messages；文本、tool_use、usage 和 SSE events 转为 Chat |
 
-Anthropic base URL 可填 `https://api.anthropic.com` 或 `https://api.anthropic.com/v1`。OpenAI 与 Responses base URL 填带 `/v1` 的 URL。上游 URL 只接受 HTTPS；本机回环地址可用 HTTP。
+非 Raw 协议的渠道 Base URL 会在保存时自动补齐末尾 `/v1`，已经包含 `/v1` 的地址保持不变；Raw 渠道原样保留输入路径。Anthropic 可填 `https://api.anthropic.com` 或 `https://api.anthropic.com/v1`，实际端点均为 `/v1/messages`。上游 URL 只接受 HTTPS；本机回环地址可用 HTTP。
 
 典型字段对应关系：
 
@@ -130,7 +130,7 @@ claude-model   Provider C  claude-sonnet      1
 
 **默认零配置**：添加渠道并保存后，上游模型立即出现在 `/v1/models`，客户端直接用上游模型名即可调用；网关把请求透传给开启了自动路由的渠道。只有需要“公开别名 → 上游模型”改名、或给同一别名配置多渠道路由权重时，才需要显式路由。
 
-多个启用渠道使用同一公开别名时，网关按权重执行平滑加权轮询，并把 `model` 改写成所选渠道的上游 ID。关闭渠道或路由会立即影响候选池；`GET /v1/models` 只列出可用公开别名，并应用客户端 key 的模型 ACL。
+多个启用渠道使用同一公开别名时，网关按权重执行平滑加权轮询，并把 `model` 改写成所选渠道的上游 ID。关闭渠道或路由会立即影响候选池；`GET /v1/models` 只列出可用公开别名，所有客户端 key 共用这组启用路由。
 
 当前不会对推理请求自动故障转移或重发。超时后上游是否已经执行无法从网关侧确定，重发会带来重复调用；失败记录保留在控制台统计中。
 
@@ -149,7 +149,7 @@ claude-model   Provider C  claude-sonnet      1
 | `/admin/api/upstreams/{id}/discover` | 请求上游 `/models` 并刷新缓存 |
 | `/admin/api/upstreams/{id}/import` | 可选：按模型批量创建显式路由，可传 `models`、`weight`、`prefix` |
 | `/admin/api/routes` | 模型路由 CRUD |
-| `/admin/api/keys` | 客户端 key 查询、吊销；`POST` 只传 `name` 即生成全模型 key，传 `models` 则限定 ACL |
+| `/admin/api/keys` | 客户端 key 查询、创建、直接删除；`POST` 只需 `name`，传入的旧 `models` 字段不再限制访问 |
 | `/admin/api/keys/bulk` | 批量生成（`keys: [{ name }]` 默认全模型） |
 
 ## 鉴权与本地数据
@@ -194,7 +194,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 隐私脱敏覆盖结构化密钥字段与 URL 敏感值；内置邮箱规则限定匹配长度，自定义正则限制复杂度与重复上限。
 - 转换 SSE、Anthropic SSE 与 Raw 响应均等待客户端 drain 并传播断连；上游数据在背压期间暂停读取。
 - HTTP/2 冷启动先占用建连名额，再发起连接；同时建连与已就绪 session 均受单源池上限约束。
-- 访问密钥默认不做模型选择：新建 key 自动覆盖全部已启用路由，后续新增路由立即可用；需要时仍可通过 API 传入 `models` 收紧 ACL。
+- 访问密钥不再绑定模型 ACL：新旧密钥均动态访问所有已启用的显式模型路由；新增路由后现有密钥立即可用，停用路由后立即失去该模型访问权。旧密钥没有加密副本时，首次复制会重新生成 token 并让旧 token 失效；删除密钥会移除数据库记录并立即使 token 失效。
 - 请求日志默认保留 30 天，分批清理；FTS5 trigram 加速检索，总览 24 小时数据改为单次日志分组扫描。
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；自动模型列表与自动路由保持一致。
@@ -224,7 +224,7 @@ compose.yaml         本地 Docker Compose 部署
 npm test
 ```
 
-集成测试使用本地假上游验证 Responses、OpenAI Chat Completions、Anthropic Messages 的协议端点、认证头、字段转换、模型别名、加权路由、流式转换、密钥加密与模型 ACL。
+集成测试使用本地假上游验证 Responses、OpenAI Chat Completions、Anthropic Messages 的协议端点、认证头、字段转换、模型别名、加权路由、流式转换、密钥加密、旧密钥全路由访问与删除后即时失效。
 
 当前项目不含余额计费、多租户组织、渠道健康探测、熔断、自动重试或完整 OpenAI 参数覆盖。协议契约参考 OpenAI [Responses API](https://platform.openai.com/docs/api-reference/responses)、[Chat Completions API](https://platform.openai.com/docs/api-reference/chat) 和 Anthropic [Messages API](https://platform.claude.com/docs/en/api/messages)。
 
