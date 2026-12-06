@@ -110,7 +110,8 @@ function apiKeyIdentity(req) {
   const row = store.getApiKeyByPrefix(match[1]);
   if (!row || !row.enabled || !constantHashMatches(token, row.secret_hash)) return null;
   store.touchApiKey(row.id);
-  const allowedModels = row.allowed_models ? JSON.parse(row.allowed_models).filter((model) => routedModels.includes(model)) : [];
+  // No stored restriction means unrestricted: the key follows every currently enabled route, including future ones.
+  const allowedModels = row.allowed_models ? JSON.parse(row.allowed_models).filter((model) => routedModels.includes(model)) : routedModels;
   return { prefix: row.prefix, allowedModels, legacyModels: [] };
 }
 function recordRequest(data) { try { store.recordRequest(data); } catch (error) { console.error(`request log write failed (${data.requestId}): ${error.message}`); } }
@@ -120,10 +121,14 @@ function validateModel(value, label) { if (typeof value !== 'string' || !value.t
 function parseEnabled(value, fallback = true) { if (value === undefined) return fallback; if (typeof value !== 'boolean') throw apiError(400, 'enabled must be a boolean', 'invalid_field'); return value; }
 function parseWeight(value, fallback = 1) { const weight = value === undefined ? fallback : Number(value); if (!Number.isInteger(weight) || weight < 1 || weight > 1000) throw apiError(400, 'weight must be an integer between 1 and 1000', 'invalid_weight'); return weight; }
 function parseAllowedModels(value) {
-  if (value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0)) return null;
+  // Omitted, null or blank means unrestricted; an explicitly empty list is a mistake worth reporting.
+  if (value === undefined || value === null || value === '') return null;
+  if (Array.isArray(value) && value.length === 0) throw apiError(400, 'models must contain at least one model when provided', 'invalid_models');
   const models = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : null;
   if (!models || models.length > 100) throw apiError(400, 'models must be an array or comma-separated string', 'invalid_models');
-  const unique = [...new Set(models.map((model) => validateModel(model, 'model')))];
+  const named = models.filter((model) => typeof model === 'string' && model.trim());
+  if (!named.length) throw apiError(400, 'models must contain at least one model when provided', 'invalid_models');
+  const unique = [...new Set(named.map((model) => validateModel(model, 'model')))];
   const unrouted = unique.filter((model) => !store.hasRoutedModel(model));
   if (unrouted.length) throw apiError(400, `Models without an enabled route: ${unrouted.join(', ')}`, 'model_not_routed');
   return unique;
@@ -692,25 +697,20 @@ async function handleAdminApi(req, res, url) {
     if (path === '/keys' && req.method === 'GET') return json(res, 200, listPage(store.listApiKeys(), url));
     if (path === '/keys' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name'); const allowedModels = parseAllowedModels(body.models);
-      if (!allowedModels?.length) throw apiError(400, 'At least one enabled routed model must be selected', 'models_required');
       const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
       const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels }); return json(res, 201, { ...item, token });
     }
     if (path === '/keys/bulk' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536));
       if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 100) throw apiError(400, 'keys must contain 1–100 entries', 'invalid_keys');
-      const routed = store.listRoutedModels();
-      if (!routed.length) throw apiError(400, 'No enabled routed models are available for client keys', 'models_required');
       const created = body.keys.map((entry) => {
         const item = requireObject(entry);
         const name = validateName(item.name, 'name');
         const allowedModels = parseAllowedModels(item.models);
-        if (!allowedModels?.length) throw apiError(400, 'Each bulk key must include at least one routed model', 'models_required');
         const prefix = randomBytes(6).toString('hex');
         const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
         return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), allowedModels, token };
       });
-      if (created.some((item) => item.allowedModels.some((model) => !routed.includes(model)))) throw apiError(400, 'Every key model must have an enabled route', 'model_not_routed');
       store.createApiKeys(created);
       const rows = new Map(store.listApiKeys().map((row) => [row.prefix, row]));
       return json(res, 201, { data: created.map(({ prefix, token }) => ({ ...rows.get(prefix), token })) });

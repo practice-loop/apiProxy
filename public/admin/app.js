@@ -156,7 +156,7 @@ function renderKeys() {
   const action = '<button class="button button-secondary" data-action="bulk-revoke-keys">批量吊销</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
   const items = filteredItems('keys');
   const page = currentPage('keys', items.length);
-  const rows = items.slice(page.start, page.start + page.size).map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">无模型权限</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `${key.has_secret ? `<button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button>` : '<span class="muted">旧密钥</span>'}<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
+  const rows = items.slice(page.start, page.start + page.size).map((key) => `<tr><td>${key.enabled ? `<input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}">` : ''}</td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models">${key.allowed_models?.length ? key.allowed_models.map((model) => `<span class="key-prefix">${esc(model)}</span> `).join('') : '<span class="muted">全部模型</span>'}</td><td>${badge(key.enabled, '有效', '已吊销')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions">${key.enabled ? `${key.has_secret ? `<button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button>` : '<span class="muted">旧密钥</span>'}<button class="action-button danger" data-action="revoke-key" data-id="${esc(key.id)}">吊销</button>` : '<span class="muted">—</span>'}</div></td></tr>`).join('');
   return `${heading('访问密钥', '创建独立客户端密钥，可限制可调用的公开模型。', action)}
     <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>密钥仅能调用已启用路由模型；支持随时重复复制。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
         ${state.keys.length ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${pager('keys', items.length)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
@@ -275,17 +275,14 @@ function routeForm(route = null) {
   loadModels();
 }
 function keyForm() {
-  const routedModels = [...new Set(state.routes.filter((route) => route.effective_enabled).map((route) => route.public_model))].sort();
-  const modelOptions = routedModels.map((model) => `<label class="check-row"><input type="checkbox" name="models" value="${esc(model)}" checked> ${esc(model)}</label>`).join('');
   openModal('创建访问密钥', 'CLIENT ACCESS', `<form class="form-grid">
     <label class="field"><span class="field-label">密钥名称（每行一个）</span><textarea name="names" required placeholder="production-app\nstaging-app" autofocus></textarea><span class="field-hint">可一次创建多把密钥，最多 100 把。创建后可在列表中重复复制。</span></label>
-    <fieldset class="field"><legend class="field-label">可调用模型</legend>${modelOptions || '<span class="muted">当前没有已启用的显式模型路由；自动发现模型不会授权给客户端密钥。</span>'}</fieldset>
+    <div class="field"><span class="field-label">可调用模型</span><span class="field-hint">默认拥有全部模型权限：密钥自动跟随所有已启用路由，之后新增的路由同样立即可用，无需重新生成。</span></div>
     <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit">批量生成</button></div>
   </form>`, async (formData) => {
     const names = String(formData.get('names') ?? '').split(/[\n\r,]/).map((name) => name.trim()).filter(Boolean);
     if (!names.length || names.length > 100) throw new Error('密钥名称数量需为 1–100');
-    const models = [...new Set(formData.getAll('models').flatMap((value) => String(value).split(',').map((model) => model.trim()).filter(Boolean)))];
-    const created = await api('/keys/bulk', { method: 'POST', body: JSON.stringify({ keys: names.map((name) => ({ name, models })) }) });
+    const created = await api('/keys/bulk', { method: 'POST', body: JSON.stringify({ keys: names.map((name) => ({ name })) }) });
     closeModal(); await refreshData(); showCreatedKeys(created.data); toast(`已创建 ${created.data.length} 把访问密钥`);
   });
 }

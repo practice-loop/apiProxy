@@ -30,7 +30,7 @@ npm test
 npm start
 ```
 
-打开 `http://127.0.0.1:8787/admin`，使用 `admin / 123456` 登录，在“上游渠道”创建渠道。默认自动发现模型并开启自动路由；需要别名或固定权重时配置“模型路由”。在“访问密钥”生成客户端 API key 并分配模型权限，或使用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
+打开 `http://127.0.0.1:8787/admin`，使用 `admin / 123456` 登录，在“上游渠道”创建渠道。默认自动发现模型并开启自动路由；需要别名或固定权重时配置“模型路由”。在“访问密钥”填写名称即可生成客户端 API key：默认拥有全部模型路由权限，不必逐个选择模型，新增路由自动生效；也可选用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
 
 上游凭据加密密钥 `MASTER_KEY` 可以是**任意非空字符串**（1 个字符也行，例如 `314452`）：64 位十六进制按原始 AES-256 密钥使用，其他长度走 scrypt 派生出 256 位密钥，两者都加密为 AES-256-GCM。留空时首次使用会自动生成并保存到 `${DATABASE_PATH}.master-key`（默认 `data/gateway.db.master-key`）。首尾空白和成对引号会被去掉。数据库、此密钥文件及 SQLite WAL 应一同纳入受控持久化备份；更换 `MASTER_KEY` 后旧凭据将无法解密，控制台重新保存一次上游 API key 即可。Docker Compose 的 `gateway-data` volume 保存数据库与密钥文件。
 
@@ -64,7 +64,7 @@ taskkill /PID <pid> /F
 - **模型自动发现**：保存渠道后自动请求上游 `/models`（Anthropic 走 `/v1/models`）并缓存，`/v1/models` 直接列出这些模型，客户端立刻可见可调。
 - **一键导入（可选）**：需要改别名或固定权重时才用“导入全部”批量生成显式路由；上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
 - **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
-- **访问密钥**：创建 `gw_...` key，可指定模型 ACL、重复复制和即时吊销；列表支持分页与搜索。
+- **访问密钥**：填写名称即可批量生成 `gw_...` key，默认对全部已启用路由可用，新增路由自动生效；需要收紧时可在 API 里传 `models` 指定 ACL。支持重复复制、即时吊销、分页与搜索。
 - **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥；默认滚动保留 30 天，支持按三字符以上内容快速检索。
 - **管理设置**：修改至少 6 位的管理员密码，随机盐和 scrypt 哈希存入 SQLite，重启后保留。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
@@ -85,7 +85,7 @@ taskkill /PID <pid> /F
 
 ## 渠道协议与映射
 
-- `/v1/models` 合并启用的显式路由与已发现的自动路由模型，并按客户端 key 的模型 ACL 过滤。
+- `/v1/models` 列出启用的显式路由；有模型 ACL 的 key 只看到 ACL 内的模型，未指定 ACL 的 key 看到全部路由。
 - Raw 渠道保留 Chat、Responses、Anthropic 入站请求体与对应路径；响应状态码、内容类型和字节流直接透传。
 
 | 控制台协议 | 上游端点 | 上游鉴权 | 转换行为 |
@@ -149,7 +149,8 @@ claude-model   Provider C  claude-sonnet      1
 | `/admin/api/upstreams/{id}/discover` | 请求上游 `/models` 并刷新缓存 |
 | `/admin/api/upstreams/{id}/import` | 可选：按模型批量创建显式路由，可传 `models`、`weight`、`prefix` |
 | `/admin/api/routes` | 模型路由 CRUD |
-| `/admin/api/keys` | 客户端 key 查询、创建、吊销 |
+| `/admin/api/keys` | 客户端 key 查询、吊销；`POST` 只传 `name` 即生成全模型 key，传 `models` 则限定 ACL |
+| `/admin/api/keys/bulk` | 批量生成（`keys: [{ name }]` 默认全模型） |
 
 ## 鉴权与本地数据
 
@@ -193,6 +194,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 隐私脱敏覆盖结构化密钥字段与 URL 敏感值；内置邮箱规则限定匹配长度，自定义正则限制复杂度与重复上限。
 - 转换 SSE、Anthropic SSE 与 Raw 响应均等待客户端 drain 并传播断连；上游数据在背压期间暂停读取。
 - HTTP/2 冷启动先占用建连名额，再发起连接；同时建连与已就绪 session 均受单源池上限约束。
+- 访问密钥默认不做模型选择：新建 key 自动覆盖全部已启用路由，后续新增路由立即可用；需要时仍可通过 API 传入 `models` 收紧 ACL。
 - 请求日志默认保留 30 天，分批清理；FTS5 trigram 加速检索，总览 24 小时数据改为单次日志分组扫描。
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；自动模型列表与自动路由保持一致。

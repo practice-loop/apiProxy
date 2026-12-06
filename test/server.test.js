@@ -252,6 +252,30 @@ test('control plane manages encrypted upstreams, weighted routes and scoped clie
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'shared-model']);
 
+  // A key created without an explicit model selection is unrestricted and follows the live route table.
+  const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models' }) });
+  assert.equal(unrestrictedResponse.status, 201);
+  const unrestrictedKey = await unrestrictedResponse.json();
+  assert.equal(unrestrictedKey.allowed_models, null);
+  const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
+  const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  const scopedStillScoped = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
+  assert.equal(scopedStillScoped.data.some((model) => model.id === 'later-model'), false);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
+  const emptySelection = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'empty', models: [] }) });
+  assert.equal(emptySelection.status, 400);
+  assert.equal((await emptySelection.json()).error.code, 'invalid_models');
+  const bulkUnrestricted = await (await adminFetch(gatewayUrl, adminKey, '/keys/bulk', {
+    method: 'POST', body: JSON.stringify({ keys: [{ name: 'bulk-unrestricted' }] })
+  })).json();
+  assert.equal(bulkUnrestricted.data.length, 1);
+  assert.equal(bulkUnrestricted.data[0].allowed_models, null);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(bulkUnrestricted.data[0].id)}`, { method: 'DELETE' })).status, 200);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(unrestrictedKey.id)}`, { method: 'DELETE' })).status, 200);
+
   const deniedModel = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'alpha', messages: [{ role: 'user', content: 'denied' }] })
