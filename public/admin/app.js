@@ -1,4 +1,12 @@
-const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {} };
+const numberFormatter = new Intl.NumberFormat('zh-CN');
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+const timeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const SEARCH_FIELDS = {
+  upstreams: ['name', 'base_url', 'protocol', 'fingerprint'],
+  routes: ['public_model', 'upstream_name', 'upstream_model'],
+  keys: ['name', 'prefix']
+};
+const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
 const content = document.querySelector('#content');
 const authBackdrop = document.querySelector('#auth-backdrop');
 const modalBackdrop = document.querySelector('#modal-backdrop');
@@ -16,10 +24,12 @@ const FINGERPRINT_LABELS = {
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 }
-function fmtNumber(value) { return new Intl.NumberFormat('zh-CN').format(Number(value ?? 0)); }
+function fmtNumber(value) { return numberFormatter.format(Number(value ?? 0)); }
 function filteredItems(key) {
   const query = (state.queries[key] ?? '').trim().toLowerCase();
-  return query ? state[key].filter((item) => JSON.stringify(item).toLowerCase().includes(query)) : state[key];
+  if (!query) return state[key];
+  const index = state.searchIndex[key];
+  return state[key].filter((item, position) => (index?.[position] ?? JSON.stringify(item).toLowerCase()).includes(query));
 }
 function currentPage(key, length, size = 10) {
   const pages = Math.max(1, Math.ceil(length / size));
@@ -36,7 +46,7 @@ function serverPager(key, result) {
   const pages = Math.max(1, Math.ceil(result.total / result.page_size));
   return `<nav class="pagination" aria-label="${esc(titles[key] ?? '列表')}分页"><span>共 ${fmtNumber(result.total)} 项</span><button class="button button-secondary button-small" data-page-step="-1" data-page-key="${key}" ${result.page === 1 ? 'disabled' : ''}>上一页</button><span>第 ${result.page} / ${pages} 页</span><button class="button button-secondary button-small" data-page-step="1" data-page-key="${key}" ${result.page === pages ? 'disabled' : ''}>下一页</button></nav>`;
 }
-function fmtDate(value) { return value ? new Date(Number(value)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'; }
+function fmtDate(value) { return value ? dateFormatter.format(Number(value)) : '—'; }
 function toast(message, type = 'success') {
   const item = document.createElement('div');
   item.className = `toast ${type}`;
@@ -70,6 +80,7 @@ async function refreshData() {
   state.upstreams = upstreams.data;
   state.routes = routes.data;
   state.keys = keys.data;
+  state.searchIndex = Object.fromEntries(Object.entries(SEARCH_FIELDS).map(([key, fields]) => [key, state[key].map((item) => fields.map((field) => String(item[field] ?? '').toLowerCase()).join(' '))]));
   state.requests = requests;
   document.querySelector('#nav-upstreams').textContent = state.upstreams.length;
   document.querySelector('#nav-routes').textContent = state.routes.filter((route) => route.effective_enabled).length;
@@ -96,14 +107,17 @@ function renderOverview() {
   const inputShare = tokenTotal ? Math.round(inputTokens / tokenTotal * 100) : 0;
   const status = { success: 0, client_error: 0, upstream_error: 0, ...Object.fromEntries((overview.by_status ?? []).map((item) => [item.category, Number(item.requests)])) };
   const totalStatus = Object.values(status).reduce((sum, value) => sum + value, 0);
-  const statsBars = (items, metric, label) => items?.length ? items.map((item) => {
-    const amount = Number(item[metric] ?? 0);
+  const statsBars = (items, metric, label) => {
+    if (!items?.length) return '<div class="muted">近 24 小时暂无数据</div>';
     const maximum = Math.max(...items.map((entry) => Number(entry[metric] ?? 0)), 1);
-    return `<div class="metric-row"><div><span title="${esc(item.name)}">${esc(item.name)}</span><strong>${fmtNumber(amount)} ${esc(label)}</strong></div><div class="metric-track"><i style="width:${Math.round(amount / maximum * 100)}%"></i></div><small class="metric-detail">输入 ${fmtNumber(item.input_tokens)} · 输出 ${fmtNumber(item.output_tokens)} tokens</small></div>`;
-  }).join('') : '<div class="muted">近 24 小时暂无数据</div>';
+    return items.map((item) => {
+      const amount = Number(item[metric] ?? 0);
+      return `<div class="metric-row"><div><span title="${esc(item.name)}">${esc(item.name)}</span><strong>${fmtNumber(amount)} ${esc(label)}</strong></div><div class="metric-track"><i style="width:${Math.round(amount / maximum * 100)}%"></i></div><small class="metric-detail">输入 ${fmtNumber(item.input_tokens)} · 输出 ${fmtNumber(item.output_tokens)} tokens</small></div>`;
+    }).join('');
+  };
   const hourly = overview.hourly ?? [];
   const peak = Math.max(1, ...hourly.map((item) => Number(item.requests)));
-  const trend = hourly.map((item) => `<div class="hour-bar" title="${esc(new Date(item.hour).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }))} · ${item.requests} 次 · ${item.errors} 次失败"><i style="height:${item.requests / peak * 100}%"></i></div>`).join('');
+  const trend = hourly.map((item) => `<div class="hour-bar" title="${esc(timeFormatter.format(new Date(item.hour)))} · ${item.requests} 次 · ${item.errors} 次失败"><i style="height:${item.requests / peak * 100}%"></i></div>`).join('');
   return `${heading('总览', '查看渠道状态、模型覆盖与最近的网关请求。', '<button class="button button-secondary" data-page="routes">查看模型路由 <span>→</span></button>')}
     <section class="stats-grid">
       <article class="stat-card"><div class="stat-head"><span>已启用上游</span><span class="stat-icon">⇄</span></div><div class="stat-value">${fmtNumber(overview.upstreams_enabled)}</div><div class="stat-foot">共配置 ${fmtNumber(overview.upstreams_total)} 个渠道</div></article>
@@ -174,7 +188,8 @@ function renderSettings() {
   return `${heading('管理设置', '更改控制台访问密码。修改后当前会话继续有效，新密码立即写入本地数据库。')}
     <section class="settings-grid"><article class="panel settings-card"><div class="panel-title">管理员访问密码</div><p class="panel-subtitle">密码长度至少 6 个非空白字符，使用独立随机盐和 scrypt 哈希保存。</p><form id="password-form" class="form-grid"><label class="field"><span class="field-label">当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label><label class="field"><span class="field-label">新密码</span><input name="new_password" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span class="field-label">确认新密码</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required></label><div class="form-error" id="password-error"></div><button class="button button-primary" type="submit">保存新密码</button></form></article></section>`;
 }
-function renderPage() {
+function renderPage({ animate = true } = {}) {
+  content.classList.toggle('is-updating', !animate);
   document.querySelector('#crumb-title').textContent = titles[state.page];
   const renderers = { overview: renderOverview, upstreams: renderUpstreams, routes: renderRoutes, keys: renderKeys, requests: renderRequests, settings: renderSettings };
   content.innerHTML = renderers[state.page]();
@@ -465,7 +480,7 @@ document.querySelector('#content').addEventListener('input', (event) => {
         const requests = await api(`/requests?${params}`);
         if (query !== state.queries.requests) return;
         state.requests = requests;
-        renderPage();
+        renderPage({ animate: false });
         const input = document.querySelector('#request-search');
         input?.focus(); input?.setSelectionRange(input.value.length, input.value.length);
       } catch (error) { toast(error.message, 'error'); }
@@ -476,7 +491,7 @@ document.querySelector('#content').addEventListener('input', (event) => {
   state.queries[state.page] = event.target.value;
   state.pageNo[state.page] = 1;
   const caret = event.target.selectionStart;
-  renderPage();
+  renderPage({ animate: false });
   const search = document.querySelector('#table-search');
   search.focus(); search.setSelectionRange(caret, caret);
 });
