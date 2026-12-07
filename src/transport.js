@@ -28,13 +28,22 @@ function responseObject(status, headers, stream, cleanup) {
     status,
     headers: { get: (name) => headerLookup(headers, name) },
     body: null,
-    async text() {
-      const chunks = [];
-      for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      cleanup();
-      return Buffer.concat(chunks).toString('utf8');
+    async text(maxBytes = 16 * 1024 * 1024) {
+      const chunks = []; let size = 0;
+      try {
+        for await (const chunk of stream) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += bytes.length;
+          if (size > maxBytes) {
+            stream.destroy?.();
+            throw Object.assign(new Error(`Upstream response exceeded ${maxBytes} bytes`), { code: 'upstream_response_too_large' });
+          }
+          chunks.push(bytes);
+        }
+        return Buffer.concat(chunks, size).toString('utf8');
+      } finally { cleanup(); }
     },
-    async json() { return JSON.parse(await self.text()); }
+    async json(maxBytes = 16 * 1024 * 1024) { return JSON.parse(await self.text(maxBytes)); }
   };
   self.body = {
     [Symbol.asyncIterator]() { return stream[Symbol.asyncIterator](); }

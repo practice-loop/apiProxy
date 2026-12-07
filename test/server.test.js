@@ -294,7 +294,7 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   const listedKeys = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
   assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
 
   // A key created without model selection follows every current and future enabled route.
   const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models', models: [] }) });
@@ -302,10 +302,10 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
   const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'later-model', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
   const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
   assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
@@ -317,6 +317,11 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(bulkUnrestricted.data[0].id)}`, { method: 'DELETE' })).status, 200);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(unrestrictedKey.id)}`, { method: 'DELETE' })).status, 200);
 
+  const discoveredCall = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'discovered route works' }] })
+  });
+  assert.equal(discoveredCall.status, 200);
   const deniedModel = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'alpha', messages: [{ role: 'user', content: 'denied' }] })
@@ -324,11 +329,11 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.equal(deniedModel.status, 403);
   const undiscoveredDenied = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'unrouted is denied' }] })
+    body: JSON.stringify({ model: 'nonexistent-model', messages: [{ role: 'user', content: 'unrouted is denied' }] })
   });
   assert.equal(undiscoveredDenied.status, 403);
   const undiscoveredListed = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
-  assert.equal((await undiscoveredListed.json()).data.some((model) => model.id === 'claude-haiku'), false);
+  assert.equal((await undiscoveredListed.json()).data.some((model) => model.id === 'nonexistent-model'), false);
 
   const firstLegacy = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
@@ -338,9 +343,9 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.equal(firstLegacy.status, 200);
   assert.equal(completion.object, 'chat.completion');
   assert.equal(completion.choices[0].message.content, 'hello');
-  assert.equal(seen[0].url, '/v1/responses');
-  assert.equal(seen[0].authorization, 'Bearer legacy-upstream-secret');
-  assert.equal(seen[0].body.max_output_tokens, 16);
+  assert.equal(seen.at(-1).url, '/v1/responses');
+  assert.equal(seen.at(-1).authorization, 'Bearer legacy-upstream-secret');
+  assert.equal(seen.at(-1).body.max_output_tokens, 16);
 
   const openaiResponse = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
@@ -442,9 +447,9 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
-  const hiddenModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
-  assert.equal(hiddenModel.status, 404);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  const discoveredModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
+  assert.equal(discoveredModel.status, 200);
 
   const autoRouted = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },

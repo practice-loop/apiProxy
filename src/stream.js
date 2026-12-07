@@ -181,10 +181,26 @@ export class AnthropicWriter {
     }
     await writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.blockIndex - 1, delta: { type: 'text_delta', text } });
   }
+  async refusal(text) {
+    if (!text) return;
+    await this.start();
+    await this.closeThinking();
+    await this.closeText();
+    if (!this.refusalOpen) {
+      this.refusalOpen = true;
+      this.refusalIndex = this.blockIndex++;
+      await writeSse(this.res, 'content_block_start', { type: 'content_block_start', index: this.refusalIndex, content_block: { type: 'text', text: '' } });
+    }
+    await writeSse(this.res, 'content_block_delta', { type: 'content_block_delta', index: this.refusalIndex, delta: { type: 'text_delta', text } });
+  }
   async toolStart(key, id, name) {
     await this.start();
     await this.closeThinking();
     await this.closeText();
+    if (this.refusalOpen) {
+      await writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.refusalIndex });
+      this.refusalOpen = false;
+    }
     const index = this.blockIndex++;
     const entry = { index, id, name, args: '', stopped: false };
     this.toolBlocks.set(key, entry);
@@ -206,6 +222,10 @@ export class AnthropicWriter {
     await this.start();
     await this.closeThinking();
     await this.closeText();
+    if (this.refusalOpen) {
+      await writeSse(this.res, 'content_block_stop', { type: 'content_block_stop', index: this.refusalIndex });
+      this.refusalOpen = false;
+    }
     const blocks = [...this.toolBlocks.values()].sort((a, b) => a.index - b.index);
     for (const block of blocks) {
       if (block.stopped) continue;
@@ -270,6 +290,7 @@ export class ResponsesWriter {
     if (!delta) return;
     await this.start();
     await this.flushReasoning();
+    await this.flushRefusal();
     if (!this.textItem) {
       this.textItem = { index: this.itemIndex, id: `msg_${this.id.slice(5)}_${this.itemIndex}`, text: '' };
       this.itemIndex += 1;
@@ -280,9 +301,50 @@ export class ResponsesWriter {
     this.textBuffer += delta;
     await this.emit({ type: 'response.output_text.delta' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, delta, logprobs: [] });
   }
+  async refusal(text) {
+    if (!text) return;
+    await this.start();
+    await this.flushReasoning();
+    await this.flushText();
+    if (!this.refusalItem) {
+      this.refusalItem = { index: this.itemIndex++, id: `refusal_${this.id.slice(5)}_${this.itemIndex}` };
+      await this.emit({ type: 'response.output_item.added' }, { output_index: this.refusalItem.index, item: { id: this.refusalItem.id, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+      await this.emit({ type: 'response.content_part.added' }, { item_id: this.refusalItem.id, output_index: this.refusalItem.index, content_index: 0, part: { type: 'refusal', refusal: '' } });
+    }
+    this.refusalText = (this.refusalText ?? '') + text;
+    await this.emit({ type: 'response.refusal.delta' }, { item_id: this.refusalItem.id, output_index: this.refusalItem.index, content_index: 0, delta: text });
+  }
+  async flushText() {
+    if (!this.textItem) return;
+    const itemId = this.textItem.id;
+    const index = this.textItem.index;
+    const part = { type: 'output_text', text: this.textBuffer, annotations: [] };
+    await this.emit({ type: 'response.output_text.done' }, { item_id: itemId, output_index: index, content_index: 0, text: this.textBuffer, logprobs: [] });
+    await this.emit({ type: 'response.content_part.done' }, { item_id: itemId, output_index: index, content_index: 0, part });
+    const item = { id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [part] };
+    await this.emit({ type: 'response.output_item.done' }, { output_index: index, item });
+    (this.closedOutput ??= []).push(item);
+    this.textItem = null;
+    this.textBuffer = '';
+  }
+  async flushRefusal() {
+    if (!this.refusalItem) return;
+    const itemId = this.refusalItem.id;
+    const index = this.refusalItem.index;
+    const part = { type: 'refusal', refusal: this.refusalText };
+    await this.emit({ type: 'response.refusal.done' }, { item_id: itemId, output_index: index, content_index: 0, refusal: this.refusalText });
+    await this.emit({ type: 'response.content_part.done' }, { item_id: itemId, output_index: index, content_index: 0, part });
+    const item = { id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [part] };
+    await this.emit({ type: 'response.output_item.done' }, { output_index: index, item });
+    (this.closedOutput ??= []).push(item);
+    this.refusalItem = null;
+    this.refusalText = '';
+  }
   async toolStart(key, callId, name) {
     await this.start();
     await this.flushReasoning();
+    await this.flushText();
+    await this.flushRefusal();
     const index = this.itemIndex;
     this.itemIndex += 1;
     this.tools.set(key, { index, id: `fc_${callId}`, call_id: callId, name, args: '' });
@@ -316,14 +378,18 @@ export class ResponsesWriter {
     if (this.done) return;
     await this.start();
     await this.flushReasoning();
-    const output = [];
-    if (this.reasoningItem) output.push({ id: this.reasoningItem.id, type: 'reasoning', summary: [{ type: 'summary_text', text: this.reasoningBuffer }], status: 'completed' });
+    await this.flushRefusal();
+    const output = [...(this.closedOutput ?? [])];
+    if (this.reasoningItem) output.unshift({ id: this.reasoningItem.id, type: 'reasoning', summary: [{ type: 'summary_text', text: this.reasoningBuffer }], status: 'completed' });
     if (this.textItem) {
       const part = { type: 'output_text', text: this.textBuffer, annotations: [] };
       await this.emit({ type: 'response.output_text.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, text: this.textBuffer, logprobs: [] });
       await this.emit({ type: 'response.content_part.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part });
-      output.push({ id: this.textItem.id, type: 'message', status: 'completed', role: 'assistant', content: [part] });
-      await this.emit({ type: 'response.output_item.done' }, { output_index: this.textItem.index, item: output[output.length - 1] });
+      const item = { id: this.textItem.id, type: 'message', status: 'completed', role: 'assistant', content: [part] };
+      output.push(item);
+      await this.emit({ type: 'response.output_item.done' }, { output_index: this.textItem.index, item });
+      this.textItem = null;
+      this.textBuffer = '';
     }
     for (const tool of [...this.tools.values()].sort((a, b) => a.index - b.index)) {
       await this.emit({ type: 'response.function_call_arguments.done' }, { item_id: tool.id, output_index: tool.index, arguments: tool.args || '{}' });

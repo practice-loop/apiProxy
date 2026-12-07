@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import http2 from 'node:http2';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
@@ -8,6 +9,14 @@ import { requestUpstream } from '../src/transport.js';
 const key = readFileSync(new URL('./fixtures/h2-key.pem', import.meta.url));
 const cert = readFileSync(new URL('./fixtures/h2-cert.pem', import.meta.url));
 
+test('buffered upstream reads stop at the configured response byte cap', async (t) => {
+  const server = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('123456789'); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const response = await requestUpstream(`http://127.0.0.1:${server.address().port}/`, { method: 'GET', headers: {} });
+  await assert.rejects(response.text(4), (error) => error.code === 'upstream_response_too_large');
+});
 test('cold HTTP/2 burst reserves session slots before connecting and caps an origin at four', async (t) => {
   const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
   const sessions = new Set();

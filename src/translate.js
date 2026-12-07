@@ -219,13 +219,14 @@ export function chatToAnthropicMessage(completion, model) {
   else if (Array.isArray(message.content)) {
     for (const part of message.content) if (part?.type === 'text' && part.text) content.push({ type: 'text', text: part.text });
   }
+  const refusal = typeof message.refusal === 'string' ? message.refusal : '';
+  if (refusal) content.push({ type: 'text', text: refusal });
   for (const call of message.tool_calls ?? []) {
-    let input = {};
     try { input = JSON.parse(call.function?.arguments ?? '{}'); } catch { input = { raw: call.function?.arguments ?? '' }; }
     content.push({ type: 'tool_use', id: call.id, name: call.function?.name ?? 'tool', input });
   }
   const finish = choice.finish_reason;
-  const stopReason = message.tool_calls?.length ? 'tool_use' : finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
+  const stopReason = message.tool_calls?.length ? 'tool_use' : refusal ? 'refusal' : finish === 'length' ? 'max_tokens' : finish === 'content_filter' ? 'refusal' : 'end_turn';
   const usage = completion?.usage ?? {};
   return {
     id: String(completion?.id ?? 'msg_gateway').startsWith('msg_') ? completion.id : `msg_${String(completion?.id ?? 'gateway').replace(/^chatcmpl-/, '')}`,
@@ -249,6 +250,8 @@ export function chatToResponsesObject(completion, model) {
   if (typeof message.content === 'string') text = message.content;
   else if (Array.isArray(message.content)) text = message.content.filter((part) => part?.type === 'text').map((part) => part.text ?? '').join('');
   if (text) output.push({ type: 'message', id: `msg_${id.slice(5)}`, status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] });
+  const refusal = typeof message.refusal === 'string' ? message.refusal : '';
+  if (refusal) output.push({ type: 'message', id: `msg_${id.slice(5)}_refusal`, status: 'completed', role: 'assistant', content: [{ type: 'refusal', refusal }] });
   for (const call of message.tool_calls ?? []) {
     output.push({ type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.function?.name ?? 'tool', arguments: call.function?.arguments ?? '{}', status: 'completed' });
   }

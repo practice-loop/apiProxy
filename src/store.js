@@ -176,9 +176,15 @@ const safeRoute = (row) => row ? ({
 }) : null;
 
 export const store = {
-  listUpstreams() {
-    return db.prepare(`SELECT u.*, (SELECT COUNT(*) FROM discovered_models d WHERE d.upstream_id=u.id) AS model_count
-      FROM upstreams u ORDER BY u.created_at DESC, u.id`).all().map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0 }));
+  listUpstreams(options = null) {
+    const base = `SELECT u.*, (SELECT COUNT(*) FROM discovered_models d WHERE d.upstream_id=u.id) AS model_count FROM upstreams u`;
+    if (!options) return db.prepare(`${base} ORDER BY u.created_at DESC, u.id`).all().map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0 }));
+    const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
+    const where = options.query ? " WHERE u.name LIKE ? ESCAPE '!' OR u.base_url LIKE ? ESCAPE '!'" : '';
+    const args = options.query ? [pattern, pattern] : [];
+    const total = db.prepare(`SELECT COUNT(*) AS total FROM upstreams u${where}`).get(...args).total;
+    const rows = db.prepare(`${base}${where} ORDER BY u.created_at DESC, u.id LIMIT ? OFFSET ?`).all(...args, options.pageSize, (options.page - 1) * options.pageSize);
+    return { data: rows.map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0 })), total, page: options.page, page_size: options.pageSize };
   },
   getUpstream(id) {
     return db.prepare('SELECT * FROM upstreams WHERE id = ?').get(id) ?? null;
@@ -206,10 +212,15 @@ export const store = {
   deleteUpstream(id) {
     return db.prepare('DELETE FROM upstreams WHERE id = ?').run(id).changes > 0;
   },
-  listRoutes() {
-    return db.prepare(`SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled
-      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
-      ORDER BY r.public_model, r.created_at, r.id`).all().map(safeRoute);
+  listRoutes(options = null) {
+    const base = `SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id`;
+    if (!options) return db.prepare(`${base} ORDER BY r.public_model, r.created_at, r.id`).all().map(safeRoute);
+    const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
+    const where = options.query ? " WHERE r.public_model LIKE ? ESCAPE '!' OR u.name LIKE ? ESCAPE '!' OR r.upstream_model LIKE ? ESCAPE '!'" : '';
+    const args = options.query ? [pattern, pattern, pattern] : [];
+    const total = db.prepare(`SELECT COUNT(*) AS total FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id${where}`).get(...args).total;
+    const rows = db.prepare(`${base}${where} ORDER BY r.public_model, r.created_at, r.id LIMIT ? OFFSET ?`).all(...args, options.pageSize, (options.page - 1) * options.pageSize);
+    return { data: rows.map(safeRoute), total, page: options.page, page_size: options.pageSize };
   },
   getRoute(id) {
     const row = db.prepare(`SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled
@@ -285,13 +296,19 @@ export const store = {
     db.prepare(`INSERT INTO app_settings(setting_key, setting_value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`).run(key, value, Date.now());
   },
-  listRoutedModels() {
-    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r
-      JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1 ORDER BY id`).all().map((row) => row.id);
+  listPublicModels() {
+    return db.prepare(`SELECT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+      WHERE r.enabled=1 AND u.enabled=1
+      UNION SELECT d.model_id AS id FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
+      WHERE u.enabled=1 AND u.auto_route=1 AND NOT EXISTS (SELECT 1 FROM model_routes r WHERE r.public_model=d.model_id)
+      ORDER BY id`).all().map((row) => row.id);
   },
-  hasRoutedModel(modelId) {
-    return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+  hasPublicModel(modelId) {
+    const explicit = db.prepare('SELECT 1 FROM model_routes WHERE public_model=? LIMIT 1').get(modelId);
+    if (explicit) return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
       WHERE r.public_model=? AND r.enabled=1 AND u.enabled=1 LIMIT 1`).get(modelId));
+    return Boolean(db.prepare(`SELECT 1 FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
+      WHERE d.model_id=? AND u.enabled=1 AND u.auto_route=1 LIMIT 1`).get(modelId));
   },
   listAutoRouteUpstreams(skipUpstreamId = null) {
     const rows = db.prepare(`SELECT id, name, base_url, protocol, api_key_enc, enabled, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config FROM upstreams
@@ -330,13 +347,16 @@ export const store = {
   getApiKeyById(id) {
     return db.prepare('SELECT * FROM api_keys WHERE id=?').get(id) ?? null;
   },
-  listApiKeys() {
-    return db.prepare('SELECT id, prefix, name, secret_enc, enabled, created_at, last_used_at FROM api_keys WHERE enabled=1 ORDER BY created_at DESC')
-      .all().map((row) => ({
-        id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc),
-        allowed_models: null,
-        enabled: true, created_at: row.created_at, last_used_at: row.last_used_at
-      }));
+  listApiKeys(options = null) {
+    const base = 'SELECT id, prefix, name, secret_enc, enabled, created_at, last_used_at FROM api_keys WHERE enabled=1';
+    const decorate = (rows) => rows.map((row) => ({ id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc), allowed_models: null, enabled: true, created_at: row.created_at, last_used_at: row.last_used_at }));
+    if (!options) return decorate(db.prepare(`${base} ORDER BY created_at DESC, id`).all());
+    const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
+    const where = options.query ? " AND (name LIKE ? ESCAPE '!' OR prefix LIKE ? ESCAPE '!')" : '';
+    const args = options.query ? [pattern, pattern] : [];
+    const total = db.prepare(`SELECT COUNT(*) AS total FROM api_keys WHERE enabled=1${where}`).get(...args).total;
+    const rows = db.prepare(`${base}${where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`).all(...args, options.pageSize, (options.page - 1) * options.pageSize);
+    return { data: decorate(rows), total, page: options.page, page_size: options.pageSize };
   },
   saveApiKeySecret(id, secretHash, secretEnc) {
     return db.prepare('UPDATE api_keys SET secret_hash=?, secret_enc=? WHERE id=? AND enabled=1 AND secret_enc IS NULL').run(secretHash, secretEnc, id).changes > 0;

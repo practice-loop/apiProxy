@@ -18,6 +18,12 @@ export function adaptRequest(route, input, source = 'openai') {
     if (target === 'responses' && input.input === undefined && !input.previous_response_id && !input.conversation) throw new UnsupportedFeatureError('input or response context is required');
     return { ...structuredClone(input), model: route.upstream_model ?? input.model };
   }
+  if (source === 'responses' && target !== 'responses') {
+    const unsupported = ['include', 'max_tool_calls', 'truncation', 'background', 'store', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'service_tier', 'metadata'];
+    const field = unsupported.find((name) => input[name] !== undefined && input[name] !== null && input[name] !== false);
+    if (field) throw new UnsupportedFeatureError(`Responses option ${field} requires a Responses upstream`);
+    if (input.conversation || input.previous_response_id) throw new UnsupportedFeatureError('Responses conversation state requires a Responses upstream');
+  }
   if (source === 'responses' && (input.previous_response_id || input.conversation)) throw new UnsupportedFeatureError('Responses conversation state requires a Responses upstream');
   const chat = source === 'anthropic' ? anthropicRequestToChat(input) : source === 'responses' ? responsesRequestToChat(input) : input;
   const payload = target === 'responses' ? chatRequestToResponses(chat) : target === 'anthropic' ? chatRequestToAnthropic(chat) : structuredClone(chat);

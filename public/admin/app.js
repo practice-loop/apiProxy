@@ -6,7 +6,7 @@ const SEARCH_FIELDS = {
   routes: ['public_model', 'upstream_name', 'upstream_model'],
   keys: ['name', 'prefix']
 };
-const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
+const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
 const content = document.querySelector('#content');
 const authBackdrop = document.querySelector('#auth-backdrop');
 const modalBackdrop = document.querySelector('#modal-backdrop');
@@ -72,20 +72,37 @@ async function api(path, options = {}) {
   if (!response.ok) throw new Error(data.error?.message || `请求失败 (${response.status})`);
   return data;
 }
-async function refreshData() {
-  const [overview, upstreams, routes, keys, requests] = await Promise.all([
-    api('/overview'), api('/upstreams'), api('/routes'), api('/keys'), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`)
+async function refreshData({ render = true } = {}) {
+  const listPage = ['upstreams', 'routes', 'keys'].includes(state.page) ? state.page : null;
+  const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`);
+  const supportKey = listPage === 'routes' ? 'upstreams' : listPage === 'upstreams' ? 'routes' : null;
+  const [overview, requests, currentList, supportList] = await Promise.all([
+    api('/overview'), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`),
+    listPage ? loadList(listPage) : Promise.resolve(null),
+    supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null)
   ]);
   state.overview = overview;
-  state.upstreams = upstreams.data;
-  state.routes = routes.data;
-  state.keys = keys.data;
-  state.searchIndex = Object.fromEntries(Object.entries(SEARCH_FIELDS).map(([key, fields]) => [key, state[key].map((item) => fields.map((field) => String(item[field] ?? '').toLowerCase()).join(' '))]));
+  if (listPage) {
+    state[listPage] = currentList.data;
+    state.listResults[listPage] = currentList;
+    state.searchIndex[listPage] = currentList.data.map((item) => SEARCH_FIELDS[listPage].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
+  }
+  if (supportKey && supportList) state[supportKey] = supportList.data;
   state.requests = requests;
-  document.querySelector('#nav-upstreams').textContent = state.upstreams.length;
-  document.querySelector('#nav-routes').textContent = state.routes.filter((route) => route.effective_enabled).length;
-  document.querySelector('#nav-keys').textContent = state.keys.filter((key) => key.enabled).length;
-  renderPage();
+  document.querySelector('#nav-upstreams').textContent = overview.upstreams_total ?? 0;
+  document.querySelector('#nav-routes').textContent = overview.routes_enabled ?? 0;
+  document.querySelector('#nav-keys').textContent = overview.keys_enabled ?? 0;
+  if (render) renderPage();
+}
+async function refreshList(key = state.page) {
+  const serial = (state.listRequestSeq[key] ?? 0) + 1;
+  state.listRequestSeq[key] = serial;
+  const result = await api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=10&q=${encodeURIComponent(state.queries[key] ?? '')}`);
+  if (serial !== state.listRequestSeq[key]) return;
+  state[key] = result.data;
+  state.listResults[key] = result;
+  state.searchIndex[key] = result.data.map((item) => SEARCH_FIELDS[key].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
+  renderPage({ animate: false });
 }
 function heading(title, subtitle, action = '') {
   return `<div class="page-heading"><div><div class="eyebrow">CONTROL PLANE / ${esc(title).toUpperCase()}</div><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div>${action ? `<div class="heading-actions">${action}</div>` : ''}</div>`;
@@ -143,37 +160,37 @@ function renderOverview() {
 }
 function renderUpstreams() {
   const action = '<button class="button button-primary" data-action="add-upstream"><span>＋</span> 添加上游</button>';
-  const items = filteredItems('upstreams');
-  const page = currentPage('upstreams', items.length);
-  const rows = items.slice(page.start, page.start + page.size).map((item) => {
+  const items = state.upstreams;
+  const result = state.listResults.upstreams ?? { total: 0, page: 1, page_size: 10 };
+  const rows = items.map((item) => {
     const routed = state.routes.filter((route) => route.upstream_id === item.id).length;
     return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)} · ${item.privacy_config?.enabled ? '自动脱敏开启' : '自动脱敏关闭'}</small></div></td><td>${badge(item.enabled)}</td><td><button class="action-button" data-action="toggle-upstream" data-id="${esc(item.id)}" data-enabled="${!item.enabled}">${item.enabled ? '停用渠道' : '启用渠道'}</button>${item.auto_route ? '<span class="badge badge-on">自动路由</span>' : '<span class="badge badge-off">仅显式路由</span>'}</td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="select-import-models" data-id="${esc(item.id)}">选择导入</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
   }).join('');
   return `${heading('上游渠道', '维护上游地址、凭据与渠道开关；模型列表从上游自动拉取，可一键导入为路由。', action)}
-      <div class="table-card"><div class="table-toolbar"><div><h2>渠道列表 <span class="muted">(${state.upstreams.length})</span></h2><p>凭据使用 AES-256-GCM 加密后保存在本地 SQLite 数据库中。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或地址" aria-label="搜索上游"></label></div>
-        ${state.upstreams.length ? `<div class="table-wrap"><table><thead><tr><th>渠道</th><th>状态</th><th>渠道开关 / 自动路由</th><th>凭据</th><th>模型</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的渠道</td></tr>'}</tbody></table></div>${pager('upstreams', items.length)}` : emptyState('⇄', '添加你的第一个上游', '保存后会向上游 /models 自动拉取模型列表，再点“导入所选”生成路由。', '<button class="button button-primary button-small" data-action="add-upstream">配置上游渠道</button>')}
+      <div class="table-card"><div class="table-toolbar"><div><h2>渠道列表 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>凭据使用 AES-256-GCM 加密后保存在本地 SQLite 数据库中。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.upstreams ?? '')}" placeholder="搜索名称或地址" aria-label="搜索上游"></label></div>
+        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>渠道</th><th>状态</th><th>渠道开关 / 自动路由</th><th>凭据</th><th>模型</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的渠道</td></tr>'}</tbody></table></div>${serverPager('upstreams', result)}` : emptyState('⇄', '添加你的第一个上游', '保存后会向上游 /models 自动拉取模型列表，再点“导入所选”生成路由。', '<button class="button button-primary button-small" data-action="add-upstream">配置上游渠道</button>')}
     </div>
     <div class="panel" style="margin-top:15px"><div class="panel-title">分发方式</div><div class="panel-subtitle">同一公开模型绑定多个启用路由后，网关按权重执行平滑加权轮询。修改渠道或路由开关后即时生效，不需重启。</div></div>`;
 }
 function renderRoutes() {
   const action = '<button class="button button-primary" data-action="add-route"><span>＋</span> 添加模型路由</button>';
-  const items = filteredItems('routes');
-  const page = currentPage('routes', items.length);
-  const rows = items.slice(page.start, page.start + page.size).map((route) => `<tr><td><input type="checkbox" data-route-select value="${esc(route.id)}" aria-label="选择路由 ${esc(route.public_model)}"></td><td class="cell-primary">${esc(route.public_model)}</td><td><div class="provider-copy"><strong>${esc(route.upstream_name)}</strong><small>${esc(route.upstream_model)}</small></div></td><td><span class="key-prefix">${fmtNumber(route.weight)}</span></td><td>${badge(route.effective_enabled)}</td><td>${fmtDate(route.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="edit-route" data-id="${esc(route.id)}">编辑</button><button class="action-button danger" data-action="delete-route" data-id="${esc(route.id)}">删除</button></div></td></tr>`).join('');
+  const items = state.routes;
+  const result = state.listResults.routes ?? { total: 0, page: 1, page_size: 10 };
+  const rows = items.map((route) => `<tr><td><input type="checkbox" data-route-select value="${esc(route.id)}" aria-label="选择路由 ${esc(route.public_model)}"></td><td class="cell-primary">${esc(route.public_model)}</td><td><div class="provider-copy"><strong>${esc(route.upstream_name)}</strong><small>${esc(route.upstream_model)}</small></div></td><td><span class="key-prefix">${fmtNumber(route.weight)}</span></td><td>${badge(route.effective_enabled)}</td><td>${fmtDate(route.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="edit-route" data-id="${esc(route.id)}">编辑</button><button class="action-button danger" data-action="delete-route" data-id="${esc(route.id)}">删除</button></div></td></tr>`).join('');
   const bulk = '<div class="bulk-actions"><label><input type="checkbox" data-select-page="routes"> 选择本页</label><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="enable">批量启用</button><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="disable">批量停用</button><button class="button button-danger button-small" data-action="bulk-routes" data-bulk-action="delete">批量删除</button></div>';
   return `${heading('模型路由', '配置客户端可见的模型别名、上游映射和分发权重。', action)}
-     <div class="table-card"><div class="table-toolbar"><div><h2>显式路由 <span class="muted">(${state.routes.length})</span></h2><p>权重越高，平滑轮询中分配到的请求比例越大。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索模型、渠道" aria-label="搜索路由"></label></div>
-        ${state.routes.length ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${pager('routes', items.length)}` : emptyState('⌘', '还没有模型路由', '先从渠道勾选导入模型，或手动添加模型路由。', state.upstreams.length ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}
+     <div class="table-card"><div class="table-toolbar"><div><h2>显式路由 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>权重越高，平滑轮询中分配到的请求比例越大。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.routes ?? '')}" placeholder="搜索模型、渠道" aria-label="搜索路由"></label></div>
+        ${result.total ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${serverPager('routes', result)}` : emptyState('⌘', '还没有模型路由', '先从渠道勾选导入模型，或手动添加模型路由。', state.upstreams.length ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">路由示例</div><div class="panel-subtitle"><span class="code-inline">public-model → channel/model-id</span>。多个渠道可共用一个公开别名，例如 <span class="code-inline">fast-model → Provider A/model-x</span> 与 <span class="code-inline">fast-model → Provider B/model-y</span>，然后按权重分发。</div></div>`;
 }
 function renderKeys() {
   const action = '<button class="button button-secondary" data-action="bulk-delete-keys">批量删除</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
-  const items = filteredItems('keys');
-  const page = currentPage('keys', items.length);
-  const rows = items.slice(page.start, page.start + page.size).map((key) => `<tr><td><input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}"></td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models"><span class="muted">全部已启用路由模型</span></td><td>${badge(true, '有效', '已删除')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions"><button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button><button class="action-button danger" data-action="delete-key" data-id="${esc(key.id)}">删除</button></div></td></tr>`).join('');
+  const items = state.keys;
+  const result = state.listResults.keys ?? { total: 0, page: 1, page_size: 10 };
+  const rows = items.map((key) => `<tr><td><input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}"></td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models"><span class="muted">全部已启用路由模型</span></td><td>${badge(true, '有效', '已删除')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions"><button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button><button class="action-button danger" data-action="delete-key" data-id="${esc(key.id)}">删除</button></div></td></tr>`).join('');
   return `${heading('访问密钥', '密钥自动覆盖全部已启用的模型路由；支持重复复制和直接删除。', action)}
-    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${state.keys.length})</span></h2><p>所有密钥可访问全部已启用路由；新增路由即时生效。删除后密钥立即失效并从列表移除。</p></div><label class="search-box"><span>⌕</span><input id="table-search" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
-        ${state.keys.length ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${pager('keys', items.length)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
+    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>所有密钥可访问全部已启用路由；新增路由即时生效。删除后密钥立即失效并从列表移除。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.keys ?? '')}" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
+        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${serverPager('keys', result)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">客户端 Base URL</div><div class="panel-subtitle"><span class="code-inline">http://你的网关地址/v1</span> · 端点：<span class="code-inline">/chat/completions</span> 和 <span class="code-inline">/models</span></div></div>`;
 }
 function renderRequests() {
@@ -395,11 +412,11 @@ document.querySelector('#content').addEventListener('click', async (event) => {
   if (pageButton) {
     const key = pageButton.dataset.pageKey;
     state.pageNo[key] = Math.max(1, (state.pageNo[key] ?? 1) + Number(pageButton.dataset.pageStep));
-    if (key === 'overview' || key === 'requests') await refreshData(); else renderPage();
+    if (['upstreams', 'routes', 'keys'].includes(key)) await refreshList(key); else await refreshData();
     return;
   }
   const navButton = event.target.closest('[data-page]');
-  if (navButton) { state.page = navButton.dataset.page; renderPage(); return; }
+  if (navButton) { state.page = navButton.dataset.page; if (['upstreams', 'routes', 'keys'].includes(state.page)) await refreshData(); else renderPage(); return; }
   const button = event.target.closest('[data-action]');
   if (!button) return;
   const { action, id } = button.dataset;
@@ -491,9 +508,17 @@ document.querySelector('#content').addEventListener('input', (event) => {
   state.queries[state.page] = event.target.value;
   state.pageNo[state.page] = 1;
   const caret = event.target.selectionStart;
-  renderPage({ animate: false });
-  const search = document.querySelector('#table-search');
-  search.focus(); search.setSelectionRange(caret, caret);
+  const key = state.page;
+  clearTimeout(state.tableSearchTimer);
+  state.tableSearchTimer = setTimeout(async () => {
+    try {
+      const query = state.queries[key];
+      await refreshList(key);
+      if (query !== state.queries[key]) return;
+      const search = document.querySelector('#table-search');
+      search?.focus(); search?.setSelectionRange(search.value.length, search.value.length);
+    } catch (error) { toast(error.message, 'error'); }
+  }, 220);
 });
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { AnthropicWriter, pumpUpstream, writeSse } from '../src/stream.js';
+import { AnthropicWriter, ResponsesWriter, pumpUpstream, writeSse } from '../src/stream.js';
 
 class FakeResponse extends EventEmitter {
   constructor() { super(); this.frames = []; this.ended = false; this.destroyed = false; }
@@ -52,6 +52,25 @@ test('SSE backpressure releases promptly when the client disconnects', async () 
   assert.equal(reads, 1);
 });
 
+test('Anthropic writer closes refusal blocks and Responses writer emits native refusal events', async () => {
+  const anthropic = new FakeResponse();
+  const anthropicWriter = new AnthropicWriter(anthropic, { model: 'm', id: 'msg_refusal' });
+  await anthropicWriter.refusal('Declined');
+  await anthropicWriter.finish('content_filter', 2);
+  const anthropicEvents = eventsFor(anthropic);
+  const start = anthropicEvents.find((event) => event.type === 'content_block_start');
+  const stop = anthropicEvents.find((event) => event.type === 'content_block_stop');
+  assert.equal(start.index, stop.index);
+  assert.equal(anthropicEvents.find((event) => event.type === 'message_delta').delta.stop_reason, 'refusal');
+
+  const responses = new FakeResponse();
+  const responsesWriter = new ResponsesWriter(responses, { model: 'm', id: 'resp_refusal' });
+  await responsesWriter.refusal('Declined');
+  await responsesWriter.finish('content_filter', 2, 1);
+  const responseEvents = eventsFor(responses);
+  assert.equal(responseEvents.some((event) => event.type === 'response.refusal.delta' && event.delta === 'Declined'), true);
+  assert.equal(responseEvents.some((event) => event.type === 'response.refusal.done' && event.refusal === 'Declined'), true);
+});
 test('Anthropic writer assigns unique monotonic indices to multiple tool blocks and following text', async () => {
   const res = new FakeResponse();
   const writer = new AnthropicWriter(res, { model: 'm', id: 'msg_test' });

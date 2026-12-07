@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse } from '../src/protocol.js';
+import { adaptRequest } from '../src/adapt.js';
 
+test('Responses-only behavior flags reject cross-protocol conversion explicitly', () => {
+  for (const field of ['include', 'max_tool_calls', 'truncation', 'background', 'store', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'service_tier', 'metadata']) {
+    assert.throws(() => adaptRequest({ protocol: 'openai', upstream_model: 'm' }, { model: 'm', input: 'hello', [field]: field === 'include' ? ['reasoning.encrypted_content'] : true }, 'responses'), new RegExp(`Responses option ${field}`));
+  }
+});
 test('maps chat messages and scalar options to a Responses request', () => {
   const result = chatRequestToResponses({
     model: 'example-model',
