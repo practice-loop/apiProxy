@@ -136,7 +136,6 @@ async function createSession(url, { tls, h2, signal }, pool) {
       const onAbort = () => {
         const reason = signal.reason ?? new Error('Upstream HTTP/2 connection was cancelled');
         finish(reason);
-        client.socket?.destroy(reason);
         client.destroy(reason);
       };
       client.once('connect', onConnect);
@@ -149,7 +148,6 @@ async function createSession(url, { tls, h2, signal }, pool) {
     entry.closed = true;
     dropsession(pool, entry);
     client.destroy(error);
-    client.socket?.destroy(error);
     throw error;
   }
   if (entry.closed) throw new Error('Upstream HTTP/2 session closed during connect');
