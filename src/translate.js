@@ -76,7 +76,7 @@ export function anthropicRequestToChat(body) {
       const entry = { role: 'assistant', content: texts.length ? texts.join('') : null };
       if (thinking.length) entry.reasoning_content = thinking.join('');
       if (toolCalls.length) entry.tool_calls = toolCalls;
-      if (entry.content !== null || entry.tool_calls) messages.push(entry);
+      if (entry.content !== null || entry.tool_calls || entry.reasoning_content) messages.push(entry);
       continue;
     }
 

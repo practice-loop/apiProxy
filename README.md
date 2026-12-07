@@ -134,6 +134,14 @@ claude-model   Provider C  claude-sonnet      1
 
 当前不会对推理请求自动故障转移或重发。超时后上游是否已经执行无法从网关侧确定，重发会带来重复调用；失败记录保留在控制台统计中。
 
+### 流式传输与协议边界
+
+- SSE 按字节增量扫描，单个未完成帧上限为 1 MiB；超限帧按上游流错误处理，不会先缓存整个响应。OpenAI Chat 要求 `[DONE]`，Anthropic 要求 `message_stop`，Responses 接受 `response.completed` 或规范的 `response.incomplete`；EOF 缺少终止事件会按上游失败处理。
+- 入站断连会取消上游请求。上游 deadline 超时按 504 记账，客户端断连按 499；HTTP/2 建连期间取消会关闭未就绪连接并释放连接池名额。
+- 非 Raw SSE 保留公开模型别名；Raw 的状态、响应头（含 `Retry-After`）和响应字节流继续直通。普通上游 429 也向客户端传递 `Retry-After`。
+- Anthropic cache-read 与 cache-creation token 纳入 Chat `prompt_tokens` 和 `total_tokens`；缓存细项保留在 `prompt_tokens_details`。Responses 的正式 incomplete 结果按上游状态映射，不误报为完整成功。
+- Chat 转 Anthropic 时，推理预算高于客户端显式 `max_tokens` 会返回参数错误；未显式给出上限时，按 effort 设置合理的上游上限。
+
 ## API 路由
 
 | 路由 | 行为 |
@@ -175,7 +183,7 @@ claude-model   Provider C  claude-sonnet      1
 | `DATABASE_PATH` | SQLite 数据库文件 | `./data/gateway.db` |
 | `UPSTREAM_TIMEOUT_MS` | 上游推理超时 | `120000` |
 | `REQUEST_TIMEOUT_MS` | 接收完整客户端请求（含上传 body）的超时；与上游推理计时分离 | `30000` |
-| `MAX_UPSTREAM_RESPONSE_BYTES` | 缓冲式上游 JSON/错误响应体上限；SSE 与 Raw 流不走该缓冲上限 | `16777216` |
+| `MAX_UPSTREAM_RESPONSE_BYTES` | 缓冲式上游 JSON/错误响应体上限；SSE 单帧另限 1 MiB，Raw 流直通 | `16777216` |
 | `MAX_BODY_BYTES` | 客户端请求体上限 | `8388608` |
 | `REQUEST_LOG_RETENTION_DAYS` | 请求日志保留天数；`0` 关闭自动过期 | `30` |
 | `UPSTREAM_BASE_URL`, `UPSTREAM_API_KEY`, `MODELS` | 旧版单 Responses upstream 回退配置 | 未设置 |
@@ -201,7 +209,11 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；自动模型列表与自动路由保持一致。
 - HTTP/2 失败不重放推理请求；模型发现事务化并合并同渠道并发任务。
-- 验证：`npm test`（76 项回归，包含大输入脱敏、SSE drain/断连、HTTP/2 冷启动并发上限、FTS 检索与过期日志清理）。
+- 流式上游响应采用 1 MiB SSE 单帧上限与线性增量扫描；校验三种协议的终止事件，区分超时 504 与客户端断连 499，并在原生流中改写公开 model 别名。
+- HTTP/2 建连等待可中止；失败/取消时关闭未就绪连接并释放池容量。普通错误响应及 Raw 429 保留 `Retry-After`。
+- 请求日志先规范化模型值，单条坏记录不会回滚同批正常请求日志；Responses 工具调用在终态补齐最终 arguments，并按输出索引重排结果。
+- 修复 Responses incomplete 终态、拒绝流 EOF 冒充成功、保留 reasoning-only 对话与 Anthropic 缓存 token usage；跨协议缺少等价语义时显式返回参数错误。
+- 验证：`npm test`（93 项回归全部通过；覆盖分帧边界/帧上限、HTTP/2 取消、原生流别名、流式与非流式 deadline、工具参数补齐、日志批量隔离和缓存 token）。
 
 ## 项目结构
 

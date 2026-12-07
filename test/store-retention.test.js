@@ -11,6 +11,20 @@ process.env.DATABASE_PATH = filename;
 process.env.REQUEST_LOG_RETENTION_DAYS = '30';
 const { store, closeStore } = await import('../src/store.js');
 
+test('one invalid model value cannot roll back neighboring request logs', () => {
+  store.recordRequest({ requestId: 'req_valid_before', keyPrefix: 'key', publicModel: 'model-ok', upstreamId: null, upstreamName: 'Provider', status: 200, durationMs: 8 });
+  store.recordRequest({ requestId: 'req_invalid_model', keyPrefix: 'key', publicModel: { unexpected: true }, upstreamId: null, upstreamName: 'Provider', status: 400, durationMs: 1 });
+  store.recordRequest({ requestId: 'req_valid_after', keyPrefix: 'key', publicModel: 'model-ok', upstreamId: null, upstreamName: 'Provider', status: 200, durationMs: 9 });
+  store.flushPending();
+  const db = new DatabaseSync(filename);
+  const rows = db.prepare("SELECT request_id, public_model FROM request_logs WHERE request_id LIKE 'req_valid_%' OR request_id='req_invalid_model' ORDER BY request_id").all();
+  db.close();
+  assert.deepEqual(rows.map((row) => ({ ...row })), [
+    { request_id: 'req_invalid_model', public_model: null },
+    { request_id: 'req_valid_after', public_model: 'model-ok' },
+    { request_id: 'req_valid_before', public_model: 'model-ok' }
+  ]);
+});
 test('request logs use substring FTS and expire in bounded indexed batches', (t) => {
   t.after(() => { closeStore(); rmSync(directory, { recursive: true, force: true }); });
   const now = Date.now();

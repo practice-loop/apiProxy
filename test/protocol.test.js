@@ -25,6 +25,24 @@ test('maps chat messages and scalar options to a Responses request', () => {
   assert.equal(result.store, false);
 });
 
+test('maps Chat JSON-object mode to Anthropic structured output', () => {
+  const request = chatRequestToAnthropic({ model: 'm', messages: [{ role: 'user', content: 'json' }], max_tokens: 256, response_format: { type: 'json_object' } });
+  assert.deepEqual(request.output_config.format, { type: 'json_schema', schema: { type: 'object' } });
+});
+
+test('keeps reasoning-only Anthropic assistant history', async () => {
+  const { anthropicRequestToChat } = await import('../src/translate.js');
+  const result = anthropicRequestToChat({ model: 'm', max_tokens: 64, messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'private reasoning', signature: 'sig' }] }, { role: 'user', content: 'continue' }] });
+  assert.equal(result.messages[0].reasoning_content, 'private reasoning');
+  assert.equal(result.messages.length, 2);
+});
+
+test('Anthropic cached input is included in Chat token totals', () => {
+  const completion = anthropicToChatCompletion({ id: 'msg_cache', model: 'm', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 10, cache_read_input_tokens: 1000, cache_creation_input_tokens: 500, output_tokens: 20 } });
+  assert.equal(completion.usage.prompt_tokens, 1510);
+  assert.equal(completion.usage.total_tokens, 1530);
+  assert.equal(completion.usage.prompt_tokens_details.cached_tokens, 1000);
+});
 test('maps function tools and tool-call history to Responses items', () => {
   const result = chatRequestToResponses({
     model: 'example-model',

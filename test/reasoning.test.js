@@ -55,10 +55,11 @@ test('responses 入站 input reasoning item 保留', () => {
   assert.equal(c.messages[0].reasoning_content, 'hist');
 });
 
-test('chat->anthropic 请求 reasoning_effort 折算 thinking budget 且 max_tokens 大于预算', () => {
-  const r = chatRequestToAnthropic({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 100, reasoning_effort: 'high' });
-  assert.equal(r.thinking.budget_tokens, 8192);
-  assert.ok(r.max_tokens > 8192);
+test('Chat-to-Anthropic refuses reasoning budgets above an explicit token cap', () => {
+  assert.throws(() => chatRequestToAnthropic({ model: 'm', messages: [{ role: 'user', content: 'hi' }], max_tokens: 100, reasoning_effort: 'high' }), /reasoning budget must be smaller/);
+  const automatic = chatRequestToAnthropic({ model: 'm', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high' });
+  assert.equal(automatic.thinking.budget_tokens, 8192);
+  assert.equal(automatic.max_tokens, 8193);
 });
 
 test('Anthropic xhigh/max effort maps to OpenAI reasoning_effort without downgrading', () => {

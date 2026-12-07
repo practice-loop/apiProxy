@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse, parseSseFrames, sseFrameData, UnsupportedFeatureError } from './protocol.js';
+import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse, parseSseFrames, sseFrameData, anthropicChatUsage, UnsupportedFeatureError } from './protocol.js';
 import { store } from './store.js';
 import { createSecretBox, SecretBoxError } from './secrets.js';
 import { buildUpstreamHeaders, PROFILE_NAMES, upstreamTransport } from './fingerprint.js';
@@ -12,6 +12,7 @@ import { redactRequest } from './redact.js';
 import { adaptRequest } from './adapt.js';
 import { requestUpstream } from './transport.js';
 import { anthropicRequestToChat, responsesRequestToChat, chatToAnthropicMessage, chatToResponsesObject } from './translate.js';
+import { readSseFrameBatches, readProtocolSseBatches } from './sse.js';
 import { pumpUpstream, AnthropicWriter, ResponsesWriter, sseHeaders, writeWithBackpressure } from './stream.js';
 import { storageStatus } from './persistence.js';
 
@@ -51,9 +52,13 @@ async function readBody(req, limit = config.maxBody) {
   for await (const chunk of req) { size += chunk.length; if (size > limit) throw apiError(413, 'Request body too large', 'request_too_large'); chunks.push(chunk); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw apiError(400, 'Request body must be valid JSON', 'invalid_json'); }
 }
-function makeSignal(res) {
+function makeSignal(res, closeOnTimeout = false) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(Object.assign(new Error('Upstream request timed out'), { name: 'TimeoutError' })), config.timeoutMs); timeout.unref?.();
+  const timeout = setTimeout(() => {
+    const error = Object.assign(new Error('Upstream request timed out'), { name: 'TimeoutError' });
+    controller.abort(error);
+    if (closeOnTimeout && res.headersSent && !res.destroyed && !res.writableEnded) res.destroy(error);
+  }, config.timeoutMs); timeout.unref?.();
   const onClose = () => { if (!res.writableEnded) controller.abort(new Error('Client disconnected')); }; res.once('close', onClose);
   return { signal: controller.signal, cleanup: () => { clearTimeout(timeout); res.off('close', onClose); } };
 }
@@ -79,7 +84,7 @@ function headersFor(route, apiKey, requestId, accept, inbound) {
     accept,
     extraHeaders: parseJsonColumn(route.extra_headers)
   });
-  return { ...built.headers, 'x-request-id': requestId };
+  return { ...built.headers, ...(route.protocol === 'raw' ? {} : { 'accept-encoding': 'identity' }), 'x-request-id': requestId };
 }
 function transportOptions(route) {
   return upstreamTransport(route.fingerprint ?? 'auto');
@@ -235,34 +240,37 @@ function chatChunk(id, created, model, delta, reason = null) { return { id, obje
 async function streamOpenAI(upstream, res, model) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  const decoder = new TextDecoder(); let buffer = ''; let usage = null;
-  const consume = async (chunk) => {
-    buffer += chunk; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
-    for (const frame of parsed.frames) {
-      const data = sseFrameData(frame);
-      if (data === '[DONE]') { await sendSseData(res, '[DONE]'); continue; }
-      if (!data) continue;
-      let payload; try { payload = JSON.parse(data); } catch { continue; }
+  let usage = null;
+  try {
+    for await (const frames of readProtocolSseBatches(upstream.body, 'openai')) for (const frame of frames) {
+      if (frame.data === '[DONE]') { await sendSseData(res, '[DONE]'); continue; }
+      const payload = frame.payload;
+      if (!payload) continue;
       if (payload.usage) usage = payload.usage;
       payload.model = model;
       await sendSse(res, payload);
     }
-  };
-  try { for await (const chunk of upstream.body) await consume(decoder.decode(chunk, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); res.end(); return { status: 200, usage }; }
-  catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage: null }; }
+    res.end();
+    return { status: 200, usage };
+  } catch (error) {
+    if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage };
+    if (!res.destroyed && !res.writableEnded) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); }
+    return { status: 502, usage: null };
+  }
 }
 async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  const decoder = new TextDecoder(); let buffer = ''; let id = `chatcmpl-${requestId}`; const created = Math.floor(Date.now() / 1000);
+  let buffer = ''; let id = `chatcmpl-${requestId}`; const created = Math.floor(Date.now() / 1000);
+  let anthropicUsage = {};
   let started = false; let ended = false; let reason = 'stop'; let nextToolIndex = 0; const toolIndexes = new Map(); let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
   const chunk = async (delta, finish = null) => { if (!started) { started = true; await sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } await sendSse(res, chatChunk(id, created, model, delta, finish)); };
   const consume = async (input) => {
     buffer += input; const parsed = parseSseFrames(buffer); buffer = parsed.rest;
     for (const frame of parsed.frames) {
-      const data = sseFrameData(frame); if (!data) continue; let event; try { event = JSON.parse(data); } catch { continue; }
+      const data = sseFrameData(frame); if (!data) continue; let event; try { event = JSON.parse(data); } catch { throw new Error('Malformed JSON in upstream Anthropic SSE'); }
       switch (event.type) {
-        case 'message_start': id = `chatcmpl-${event.message?.id ?? requestId}`; usage.prompt_tokens = event.message?.usage?.input_tokens ?? 0; break;
+        case 'message_start': id = `chatcmpl-${event.message?.id ?? requestId}`; anthropicUsage = { ...event.message?.usage }; usage = anthropicChatUsage(anthropicUsage); break;
         case 'content_block_start': if (event.content_block?.type === 'tool_use') { const sourceIndex = event.index ?? 0; const index = nextToolIndex++; toolIndexes.set(sourceIndex, index); await chunk({ tool_calls: [{ index, id: event.content_block.id, type: 'function', function: { name: event.content_block.name, arguments: '' } }] }); } break;
         case 'content_block_delta':
           if (event.delta?.type === 'text_delta') await chunk({ content: event.delta.text ?? '' });
@@ -271,7 +279,7 @@ async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
           break;
         case 'message_delta': {
           const stop = event.delta?.stop_reason; reason = stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop';
-          usage.completion_tokens = event.usage?.output_tokens ?? 0; usage.total_tokens = usage.prompt_tokens + usage.completion_tokens; break;
+          anthropicUsage = { ...anthropicUsage, ...event.usage }; usage = anthropicChatUsage(anthropicUsage); break;
         }
         case 'message_stop':
           if (!started) await chunk({}); await chunk({}, reason);
@@ -281,36 +289,60 @@ async function streamAnthropic(upstream, res, requestId, model, includeUsage) {
       }
     }
   };
-  try { for await (const bytes of upstream.body) await consume(decoder.decode(bytes, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); if (!ended && !res.destroyed) { await sendSse(res, { error: { message: 'Anthropic stream ended without message_stop', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } return { status: 200, usage }; }
+  try { for await (const frames of readSseFrameBatches(upstream.body)) for (const frame of frames) await consume(`${frame}\n\n`); if (buffer.trim()) await consume(`${buffer}\n\n`); if (!ended && !res.destroyed) { await sendSse(res, { error: { message: 'Anthropic stream ended without message_stop', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } return { status: 200, usage }; }
   catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed && !res.writableEnded) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage }; }
 }
 async function streamResponses(upstream, res, requestId, model, includeUsage) {
   if (!upstream.body) return { status: 502, usage: null };
   res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  const decoder = new TextDecoder(); let buffer = ''; let response = null; let started = false; let textSent = false; let nextToolIndex = 0; const toolIndexes = new Map();
+  let buffer = ''; let response = null; let started = false; let textSent = false; let nextToolIndex = 0; const toolStates = new Map();
   let id = `chatcmpl-${requestId}`; let created = Math.floor(Date.now() / 1000); let reason = 'stop'; let usage = null;
   const chunk = async (delta, finish = null) => { if (!started) { started = true; await sendSse(res, chatChunk(id, created, model, { role: 'assistant' })); } await sendSse(res, chatChunk(id, created, model, delta, finish)); };
   const consume = async (input) => {
     buffer += input; const parsed = parseResponsesSse(buffer); buffer = parsed.rest;
     for (const event of parsed.events) {
-      if (event.type === 'malformed_upstream_event') continue;
+      if (event.type === 'malformed_upstream_event') throw new Error('Malformed event in upstream Responses SSE');
       if (event.type === 'response.created' || event.type === 'response.in_progress') { response = event.response ?? response; if (response?.id) id = `chatcmpl-${response.id.replace(/^resp_/, '')}`; if (response?.created_at) created = response.created_at; }
       else if (event.type === 'response.output_text.delta') { textSent = true; await chunk({ content: event.delta ?? '' }); }
       else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') await chunk({ reasoning_content: event.delta ?? '' });
       else if (event.type === 'response.refusal.delta') await chunk({ refusal: event.delta ?? '' });
-      else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') { const index = nextToolIndex++; toolIndexes.set(event.item.id, index); await chunk({ tool_calls: [{ index, id: event.item.call_id, type: 'function', function: { name: event.item.name ?? '', arguments: '' } }] }); }
-      else if (event.type === 'response.function_call_arguments.delta') { const index = toolIndexes.get(event.item_id); if (index !== undefined) await chunk({ tool_calls: [{ index, function: { arguments: event.delta ?? '' } }] }); }
+      else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
+        const index = nextToolIndex++;
+        toolStates.set(event.item.id, { index, arguments: '' });
+        await chunk({ tool_calls: [{ index, id: event.item.call_id, type: 'function', function: { name: event.item.name ?? '', arguments: '' } }] });
+      } else if (event.type === 'response.function_call_arguments.delta') {
+        const state = toolStates.get(event.item_id);
+        if (state) {
+          const delta = event.delta ?? '';
+          state.arguments += delta;
+          await chunk({ tool_calls: [{ index: state.index, function: { arguments: delta } }] });
+        }
+      }
       else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
         response = event.response ?? response; const output = response?.output ?? []; const text = output.filter((item) => item.type === 'message').flatMap((item) => item.content ?? []).filter((part) => part.type === 'output_text').map((part) => part.text ?? '').join('');
         if (!textSent && text) await chunk({ content: text });
         const calls = output.filter((item) => item.type === 'function_call');
-        for (const call of calls) if (!toolIndexes.has(call.id)) { const index = nextToolIndex++; toolIndexes.set(call.id, index); await chunk({ tool_calls: [{ index, id: call.call_id, type: 'function', function: { name: call.name, arguments: call.arguments ?? '{}' } }] }); }
+        for (const call of calls) {
+          let state = toolStates.get(call.id) ?? toolStates.get(call.call_id);
+          const finalArguments = typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments ?? {});
+          if (!state) {
+            const index = nextToolIndex++;
+            state = { index, arguments: '' };
+            await chunk({ tool_calls: [{ index, id: call.call_id, type: 'function', function: { name: call.name ?? '', arguments: '' } }] });
+          }
+          if (!finalArguments.startsWith(state.arguments)) throw new Error('Final tool arguments differ from streamed deltas');
+          const suffix = finalArguments.slice(state.arguments.length);
+          if (suffix) await chunk({ tool_calls: [{ index: state.index, function: { arguments: suffix } }] });
+          state.arguments = finalArguments;
+          toolStates.set(call.id, state);
+          toolStates.set(call.call_id, state);
+        }
         reason = calls.length ? 'tool_calls' : response?.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : 'stop';
         usage = chatUsage(response);
       } else if (event.type === 'response.failed' || event.type === 'error') throw new Error(event.error?.message ?? 'Responses stream failed');
     }
   };
-  try { for await (const bytes of upstream.body) await consume(decoder.decode(bytes, { stream: true })); await consume(decoder.decode()); if (buffer.trim()) await consume(`${buffer}\n\n`); if (res.destroyed) return { status: 499, usage }; if (!['completed', 'incomplete'].includes(response?.status)) { await sendSse(res, { error: { message: 'Responses stream ended without completed response', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } if (!started) await chunk({}); await chunk({}, reason); if (includeUsage && usage) await sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage }); await sendSseDone(res); return { status: 200, usage }; }
+  try { for await (const frames of readSseFrameBatches(upstream.body)) for (const frame of frames) await consume(`${frame}\n\n`); if (buffer.trim()) await consume(`${buffer}\n\n`); if (res.destroyed) return { status: 499, usage }; if (!['completed', 'incomplete'].includes(response?.status)) { await sendSse(res, { error: { message: 'Responses stream ended without completed response', type: 'upstream_error' } }); await sendSseDone(res); return { status: 502, usage }; } if (!started) await chunk({}); await chunk({}, reason); if (includeUsage && usage) await sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage }); await sendSseDone(res); return { status: 200, usage }; }
   catch (error) { if (error.code === 'CLIENT_DISCONNECTED' || res.destroyed) return { status: 499, usage }; if (!res.destroyed) { await sendSse(res, { error: { message: error.message, type: 'upstream_error' } }); await sendSseDone(res); } return { status: 502, usage }; }
 }
 async function handleChat(req, res, requestId, identity) {
@@ -329,27 +361,39 @@ async function handleChat(req, res, requestId, identity) {
   try { payload = makeProviderRequest(selected, input, '/chat/completions'); } catch (error) { log(400); return json(res, 400, errorBody(error.message, 'invalid_request_error')); }
   try { payload = guardPrivacy(payload, selected); } catch (error) { log(400); return json(res, 400, errorBody(error.message, 'privacy_error', 'privacy_blocked')); }
   let key; try { key = upstreamKey(selected); } catch (error) { log(503); return json(res, 503, errorBody(error.message, 'service_unavailable', 'credential_unavailable')); }
-  const abort = makeSignal(res); let upstream;
+  const abort = makeSignal(res, protocol === 'raw' || Boolean(input.stream)); let upstream;
   const outbound = headersFor(selected, key, requestId, input.stream ? 'text/event-stream' : 'application/json', req.headers);
   const transport = transportOptions(selected);
   try { upstream = await requestUpstream(endpointFor(selected, '/chat/completions'), { method: 'POST', headers: outbound, body: JSON.stringify(payload), signal: abort.signal, tls: transport.tls, h2: transport.h2 }); }
-  catch (error) { abort.cleanup(); if (res.destroyed) { log(499); return; } log(502); return json(res, 502, errorBody('Could not reach upstream API endpoint', 'upstream_error', error.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_unavailable')); }
+  catch (error) { abort.cleanup(); const timedOut = error.name === 'TimeoutError'; const status = timedOut ? 504 : 502; if (res.destroyed) { log(timedOut ? 504 : 499); return; } log(status); return json(res, status, errorBody(timedOut ? 'Upstream request timed out' : 'Could not reach upstream API endpoint', 'upstream_error', timedOut ? 'upstream_timeout' : 'upstream_unavailable')); }
   if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
   if (!upstream.ok) {
     const status = upstream.status;
-    try { const body = cleanUpstreamError(await upstream.text(config.maxResponse), status); log(status); return json(res, status, body, { 'x-upstream-status': String(status) }); }
-    catch (error) { log(502); return json(res, 502, errorBody(error.code === 'upstream_response_too_large' ? error.message : 'Could not read upstream error response', 'upstream_error', error.code ?? 'upstream_read_error')); }
+    try { const body = cleanUpstreamError(await upstream.text(config.maxResponse), status); log(status); return json(res, status, body, upstreamHeaders(upstream)); }
+    catch (error) {
+      const timedOut = abort.signal.reason?.name === 'TimeoutError';
+      const responseStatus = timedOut ? 504 : 502;
+      log(responseStatus);
+      return json(res, responseStatus, errorBody(timedOut ? 'Upstream request timed out' : error.code === 'upstream_response_too_large' ? error.message : 'Could not read upstream error response', 'upstream_error', timedOut ? 'upstream_timeout' : error.code ?? 'upstream_read_error'));
+    }
     finally { abort.cleanup(); }
   }
   if (input.stream) {
     try {
       const result = protocol === 'openai' || protocol === 'raw' ? await streamOpenAI(upstream, res, input.model) : protocol === 'anthropic' ? await streamAnthropic(upstream, res, requestId, input.model, input.stream_options?.include_usage === true) : await streamResponses(upstream, res, requestId, input.model, input.stream_options?.include_usage === true);
-      log(result.status, result.usage);
+      log(abort.signal.reason?.name === 'TimeoutError' ? 504 : result.status, result.usage);
     } finally { abort.cleanup(); }
     return;
   }
   try {
-    let response; try { response = await upstream.json(config.maxResponse); } catch { log(502); return json(res, 502, errorBody('Upstream returned invalid JSON', 'upstream_error')); }
+    let response;
+    try { response = await upstream.json(config.maxResponse); }
+    catch (error) {
+      const timedOut = abort.signal.reason?.name === 'TimeoutError';
+      const status = timedOut ? 504 : 502;
+      log(status);
+      return json(res, status, errorBody(timedOut ? 'Upstream request timed out' : error.code === 'upstream_response_too_large' ? error.message : 'Upstream returned invalid JSON', 'upstream_error', timedOut ? 'upstream_timeout' : error.code));
+    }
     if (!response || typeof response !== 'object' || Array.isArray(response)) { log(502); return json(res, 502, errorBody('Upstream returned an invalid completion object', 'upstream_error')); }
     if (response.error || response.type === 'error') { log(502); return json(res, 502, response.error ? response : errorBody(response.error?.message ?? 'Upstream error', 'upstream_error')); }
     let completion;
@@ -386,22 +430,58 @@ async function handleCountTokens(req, res, requestId, identity) {
   const text = JSON.stringify(body.messages ?? '') + JSON.stringify(body.system ?? '') + JSON.stringify(body.tools ?? '');
   return json(res, 200, { input_tokens: Math.max(1, Math.ceil(text.length / 3.6)), estimated: true }, { 'x-relay-token-count': 'estimate' });
 }
-async function pipeRawResponse(upstream, res, requestId, log, abort, usageProtocol = null) {
-  let usage = null; let buffer = ''; const decoder = new TextDecoder();
-  const observeUsage = (chunk, final = false) => {
-    if (!usageProtocol) return;
-    buffer += decoder.decode(chunk, { stream: !final });
-    const parsed = parseSseFrames(buffer); buffer = parsed.rest;
-    if (buffer.length > 1024 * 1024) buffer = '';
-    for (const frame of parsed.frames) {
-      try {
-        const event = JSON.parse(sseFrameData(frame));
-        const counts = event.usage ?? event.message?.usage ?? event.response?.usage;
-        if (counts) usage = { prompt_tokens: counts.input_tokens ?? counts.prompt_tokens ?? usage?.prompt_tokens ?? 0, completion_tokens: counts.output_tokens ?? counts.completion_tokens ?? usage?.completion_tokens ?? 0 };
-      } catch { /* Forward bytes even when a non-JSON event is encountered. */ }
-    }
-  };
+function upstreamHeaders(upstream) {
+  const headers = { 'x-upstream-status': String(upstream.status) };
+  const retryAfter = upstream.headers.get('retry-after');
+  if (retryAfter !== null) headers['retry-after'] = retryAfter;
+  return headers;
+}
+async function pipeNativeSse(upstream, res, requestId, protocol, publicModel, log, abort) {
   const headers = { 'cache-control': 'no-store', 'x-request-id': requestId };
+  for (const name of ['content-type', 'retry-after']) {
+    const value = upstream.headers.get(name);
+    if (value) headers[name] = value;
+  }
+  res.writeHead(upstream.status, headers);
+  let usage = null;
+  let rawUsage = {};
+  try {
+    for await (const frames of readProtocolSseBatches(upstream.body, protocol)) for (const frame of frames) {
+      if (protocol === 'openai' && frame.data === '[DONE]') {
+        if (!await writeWithBackpressure(res, 'data: [DONE]\n\n')) { log(abort.signal.reason?.name === 'TimeoutError' ? 504 : 499); return; }
+        continue;
+      }
+      const payload = frame.payload;
+      if (!payload) continue;
+      if (payload?.model !== undefined) payload.model = publicModel;
+      if (protocol === 'responses' && payload?.response?.model !== undefined) payload.response.model = publicModel;
+      if (protocol === 'anthropic' && payload?.message?.model !== undefined) payload.message.model = publicModel;
+      const counts = payload?.usage ?? payload?.message?.usage ?? payload?.response?.usage;
+      if (counts) {
+        if (protocol === 'anthropic') { rawUsage = { ...rawUsage, ...counts }; usage = anthropicChatUsage(rawUsage); }
+        else usage = { prompt_tokens: counts.prompt_tokens ?? counts.input_tokens ?? usage?.prompt_tokens ?? 0, completion_tokens: counts.completion_tokens ?? counts.output_tokens ?? usage?.completion_tokens ?? 0 };
+      }
+      const eventName = protocol === 'openai' ? '' : `event: ${frame.type ?? payload?.type ?? 'message'}\n`;
+      const out = `${eventName}data: ${JSON.stringify(payload)}\n\n`;
+      if (!await writeWithBackpressure(res, out)) { log(abort.signal.reason?.name === 'TimeoutError' ? 504 : 499); return; }
+    }
+    res.end();
+    log(upstream.status, usage);
+  } catch (error) {
+    const timedOut = abort.signal.reason?.name === 'TimeoutError';
+    log(res.destroyed ? (timedOut ? 504 : 499) : 502, usage);
+    if (!res.destroyed && !res.writableEnded) {
+      const type = protocol === 'responses' ? 'response.failed' : protocol === 'anthropic' ? 'error' : '';
+      const data = protocol === 'responses' ? { type, response: { status: 'failed', error: { code: 'upstream_error', message: error.message } } } : protocol === 'anthropic' ? { type, error: { type: 'api_error', message: error.message } } : { error: { message: error.message, type: 'upstream_error' } };
+      await writeSse(res, type, data).catch(() => {});
+      res.end();
+    }
+  } finally { abort.cleanup(); }
+}
+async function pipeRawResponse(upstream, res, requestId, log, abort) {
+  const headers = { 'cache-control': 'no-store', 'x-request-id': requestId };
+  const retryAfter = upstream.headers.get('retry-after');
+  if (retryAfter !== null) headers['retry-after'] = retryAfter;
   const contentType = upstream.headers.get('content-type');
   const contentEncoding = upstream.headers.get('content-encoding');
   if (contentType) headers['content-type'] = contentType;
@@ -410,15 +490,13 @@ async function pipeRawResponse(upstream, res, requestId, log, abort, usageProtoc
   try {
     if (upstream.body) {
       for await (const chunk of upstream.body) {
-        observeUsage(chunk);
-        if (!await writeWithBackpressure(res, chunk)) { log(499); return; }
+        if (!await writeWithBackpressure(res, chunk)) { log(abort.signal.reason?.name === 'TimeoutError' ? 504 : 499); return; }
       }
     }
     res.end();
-    observeUsage(new Uint8Array(), true);
-    log(upstream.status, usage);
+    log(upstream.status);
   } catch (error) {
-    if (res.destroyed || abort.signal.aborted) { log(499); return; }
+    if (res.destroyed) { log(abort.signal.reason?.name === 'TimeoutError' ? 504 : 499); return; }
     log(502);
     if (!res.destroyed) res.destroy(error);
   } finally { abort.cleanup(); }
@@ -453,22 +531,32 @@ async function handleInbound(req, res, requestId, identity, format) {
   let key;
   try { key = upstreamKey(selected); } catch (error) { log(503); return failJson(res, format, 503, error.message, 'service_unavailable', 'credential_unavailable'); }
   const streaming = Boolean(protocol === 'raw' ? input.stream : chat.stream);
-  const abort = makeSignal(res);
+  const abort = makeSignal(res, protocol === 'raw' || streaming);
   const outbound = headersFor(selected, key, requestId, streaming ? 'text/event-stream' : 'application/json', req.headers);
   const transport = transportOptions(selected);
   let upstream;
   try { upstream = await requestUpstream(endpointFor(selected, format === 'anthropic' ? '/messages' : '/responses'), { method: 'POST', headers: outbound, body: JSON.stringify(payload), signal: abort.signal, tls: transport.tls, h2: transport.h2 }); }
-  catch (error) { abort.cleanup(); if (res.destroyed) { log(499); return; } log(502); return failJson(res, format, 502, 'Could not reach upstream API endpoint', 'upstream_error', error.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_unavailable'); }
+  catch (error) { abort.cleanup(); const timedOut = error.name === 'TimeoutError'; const status = timedOut ? 504 : 502; if (res.destroyed) { log(timedOut ? 504 : 499); return; } log(status); return failJson(res, format, status, timedOut ? 'Upstream request timed out' : 'Could not reach upstream API endpoint', 'upstream_error', timedOut ? 'upstream_timeout' : 'upstream_unavailable'); }
   if (protocol === 'raw') return await pipeRawResponse(upstream, res, requestId, (status) => log(status), abort);
   if (native && upstream.ok) {
-    if (streaming) return await pipeRawResponse(upstream, res, requestId, log, abort, protocol);
+    if (streaming) return await pipeNativeSse(upstream, res, requestId, format, input.model, log, abort);
     try {
       const response = await upstream.json(config.maxResponse);
+      if (response?.error || response?.type === 'error') {
+        log(502);
+        return failJson(res, format, 502, response.error?.message ?? 'Upstream returned an error object', 'upstream_error');
+      }
       response.model = input.model;
-      log(200, { prompt_tokens: response.usage?.input_tokens ?? 0, completion_tokens: response.usage?.output_tokens ?? 0 });
+      const counts = response.usage ?? {};
+      const usage = format === 'anthropic' ? anthropicChatUsage(counts) : { prompt_tokens: counts.prompt_tokens ?? counts.input_tokens ?? 0, completion_tokens: counts.completion_tokens ?? counts.output_tokens ?? 0 };
+      log(200, usage);
       return json(res, 200, response);
-    } catch { log(502); return failJson(res, format, 502, 'Upstream returned invalid JSON', 'upstream_error'); }
-    finally { abort.cleanup(); }
+    } catch (error) {
+      const timedOut = abort.signal.reason?.name === 'TimeoutError';
+      const status = timedOut ? 504 : 502;
+      log(status);
+      return failJson(res, format, status, timedOut ? 'Upstream request timed out' : error.code === 'upstream_response_too_large' ? error.message : 'Upstream returned invalid JSON', 'upstream_error', timedOut ? 'upstream_timeout' : error.code);
+    } finally { abort.cleanup(); }
   }
   if (!upstream.ok) {
     const status = upstream.status;
@@ -476,10 +564,12 @@ async function handleInbound(req, res, requestId, identity, format) {
       const body = cleanUpstreamError(await upstream.text(config.maxResponse), status);
       log(status);
       const out = format === 'anthropic' ? anthropicFailBody(body?.error?.message ?? 'Upstream error', body?.error?.type ?? 'upstream_error') : body;
-      return json(res, status, out, { 'x-upstream-status': String(status) });
+      return json(res, status, out, upstreamHeaders(upstream));
     } catch (error) {
-      log(502);
-      return failJson(res, format, 502, error.code === 'upstream_response_too_large' ? error.message : 'Could not read upstream error response', 'upstream_error', error.code ?? 'upstream_read_error');
+      const timedOut = abort.signal.reason?.name === 'TimeoutError';
+      const responseStatus = timedOut ? 504 : 502;
+      log(responseStatus);
+      return failJson(res, format, responseStatus, timedOut ? 'Upstream request timed out' : error.code === 'upstream_response_too_large' ? error.message : 'Could not read upstream error response', 'upstream_error', timedOut ? 'upstream_timeout' : error.code ?? 'upstream_read_error');
     } finally { abort.cleanup(); }
   }
   if (streaming) {
@@ -508,10 +598,13 @@ async function handleInbound(req, res, requestId, identity, format) {
         },
         async onToolStart(key2, id, name) { await writer.toolStart(key2, id, name); },
         async onToolArgs(key2, partial) { await writer.toolArgs(key2, partial); },
-        async onToolFinal(id, name, args) { await writer.toolFinal?.(id, name, args); },
+        async onToolFinal(id, name, args) {
+          if (writer instanceof AnthropicWriter) await writer.toolFinal(id, id, name, args);
+          else await writer.toolFinal?.(id, name, args);
+        },
         onFinishReason(r) { if (r) reason = r; }
       });
-      if (res.destroyed) { log(499, result.usage); return; }
+      if (res.destroyed) { log(abort.signal.reason?.name === 'TimeoutError' ? 504 : 499, result.usage); return; }
       if (result.status === 499) { log(499, result.usage); return; }
       if (result.error || result.status >= 400) { log(502, result.usage); await writer.fail(result.error?.message ?? 'Upstream stream unavailable'); }
       else { await writer.finish(reason, result.usage?.completion_tokens ?? 0, result.usage?.prompt_tokens ?? 0); log(200, result.usage); }

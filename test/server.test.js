@@ -52,6 +52,16 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       return;
     }
     seen.push({ url: req.url, headers: req.headers, authorization: req.headers.authorization, apiKey: req.headers['x-api-key'], anthropicVersion: req.headers['anthropic-version'], userAgent: req.headers['user-agent'], body: body ? JSON.parse(body) : {} });
+    if (req.url === '/v1/responses' && ['error-native', 'retry-native'].includes(seen.at(-1).body.model)) {
+      if (seen.at(-1).body.model === 'retry-native') {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '13' });
+        res.end(JSON.stringify({ error: { message: 'slow down', type: 'rate_limit_error' } }));
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { message: 'native error object' } }));
+      }
+      return;
+    }
     if (req.url === '/v1/responses' && req.headers.authorization === 'Bearer raw-native-secret' && seen.at(-1).body.stream) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end('event: response.created\\ndata: {"type":"response.created","response":{"id":"resp_raw","status":"in_progress"}}\\n\\nevent: response.completed\\ndata: {"type":"response.completed","response":{"id":"resp_raw","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}\\n\\n');
@@ -93,6 +103,33 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       }
       return;
     }
+    if (req.url === '/v1/responses' && ['timeout-json', 'timeout-stream'].includes(seen.at(-1).body.model)) {
+      if (seen.at(-1).body.model === 'timeout-stream') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_timeout","status":"in_progress"}}\n\n');
+        res.write('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"tick"}\n\n');
+      }
+      const timer = setTimeout(() => {
+        if (!res.destroyed) {
+          if (!res.headersSent) res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'completed', output: [] }));
+        }
+      }, 5000);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
+    if (req.url === '/v1/responses' && seen.at(-1).body.model === 'tool-final-only' && seen.at(-1).body.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const response = { id: 'resp_tool_final', status: 'completed', output: [{ type: 'function_call', id: 'fc_tool', call_id: 'call_tool', name: 'weather', arguments: '{"city":"Paris"}' }], usage: { input_tokens: 5, output_tokens: 3 } };
+      res.end(`event: response.created
+data: {"type":"response.created","response":{"id":"resp_tool_final","status":"in_progress"}}
+
+event: response.completed
+data: ${JSON.stringify({ type: 'response.completed', response })}
+
+`);
+      return;
+    }
     if (req.url === '/v1/responses' && req.headers.accept === 'text/event-stream') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_stream","created_at":12,"model":"alpha","status":"in_progress"}}\n\n');
@@ -118,7 +155,7 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       UPSTREAM_BASE_URL: `http://127.0.0.1:${upstreamPort}/v1`,
       UPSTREAM_API_KEY: 'legacy-upstream-secret', PROXY_API_KEY: 'legacy-client-secret',
       ADMIN_API_KEY: adminKey, MASTER_KEY: '',
-      MODELS: 'alpha,beta', UPSTREAM_TIMEOUT_MS: '5000'
+      MODELS: 'alpha,beta', UPSTREAM_TIMEOUT_MS: '1200'
     },
     stdio: 'ignore'
   });
@@ -223,6 +260,9 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   await addRoute(openaiChannel.id, 'openai-native', 1, 'openai-model');
   await addRoute(anthropicChannel.id, 'claude-native', 1, 'anthropic-model');
   await addRoute(rawChannel.id, 'raw-model', 1, 'raw-model');
+  await addRoute(channelA.id, 'model-a', 1, 'responses-native-alias');
+  await addRoute(channelA.id, 'error-native', 1, 'responses-native-error');
+  await addRoute(channelA.id, 'retry-native', 1, 'responses-native-retry');
 
   const keyResponse = await adminFetch(gatewayUrl, adminKey, '/keys', {
     method: 'POST', body: JSON.stringify({ name: 'restricted app', models: 'shared-model,openai-model,anthropic-model' })
@@ -294,7 +334,8 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   const listedKeys = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
   assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  const testAliases = ['responses-native-alias', 'responses-native-error', 'responses-native-retry'];
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
 
   // A key created without model selection follows every current and future enabled route.
   const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models', models: [] }) });
@@ -302,10 +343,10 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
   const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'later-model', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'later-model', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
   assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
@@ -346,6 +387,30 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.equal(seen.at(-1).url, '/v1/responses');
   assert.equal(seen.at(-1).authorization, 'Bearer legacy-upstream-secret');
   assert.equal(seen.at(-1).body.max_output_tokens, 16);
+
+  const nativeResponsesStream = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'responses-native-alias', input: 'stream this', stream: true })
+  });
+  assert.equal(nativeResponsesStream.status, 200);
+  const nativeResponsesText = await nativeResponsesStream.text();
+  assert.match(nativeResponsesText, /"model":"responses-native-alias"/);
+  assert.match(nativeResponsesText, /event: response.completed/);
+  assert.equal(seen.at(-1).body.model, 'model-a');
+
+  const nativeError = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'responses-native-error', input: 'error' })
+  });
+  assert.equal(nativeError.status, 502);
+  assert.match((await nativeError.json()).error.message, /native error object/);
+
+  const nativeRateLimit = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'responses-native-retry', input: 'retry' })
+  });
+  assert.equal(nativeRateLimit.status, 429);
+  assert.equal(nativeRateLimit.headers.get('retry-after'), '13');
 
   const openaiResponse = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
@@ -447,7 +512,7 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', 'shared-model']);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const discoveredModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
   assert.equal(discoveredModel.status, 200);
 
@@ -494,6 +559,39 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   assert.equal(seen.at(-1).userAgent, 'pi/0.9.4 (omp)');
   assert.equal(seen.at(-1).headers['x-client-name'], 'pi');
 
+  const finalOnlyRoute = await addRoute(channelA.id, 'tool-final-only', 1, 'tool-final-only');
+  const finalOnlyStream = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'tool-final-only', messages: [{ role: 'user', content: 'weather' }], stream: true })
+  });
+  const finalOnlyText = await finalOnlyStream.text();
+  assert.equal(finalOnlyStream.status, 200);
+  const toolChunks = finalOnlyText.split('\n\n').map((frame) => frame.split('\n').find((item) => item.startsWith('data: '))?.slice(6)).filter(Boolean).filter((data) => data !== '[DONE]').map((data) => JSON.parse(data));
+  const finalTool = toolChunks.flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls ?? []);
+  assert.equal(finalTool.map((call) => call.function?.arguments ?? '').join(''), '{"city":"Paris"}');
+  assert.equal(toolChunks.some((chunk) => chunk.choices?.[0]?.finish_reason === 'tool_calls'), true);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(finalOnlyRoute.id)}`, { method: 'DELETE' })).status, 200);
+
+  const timeoutJsonRoute = await addRoute(channelA.id, 'timeout-json', 1, 'timeout-json');
+  const timeoutJson = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'timeout-json', messages: [{ role: 'user', content: 'wait' }] })
+  });
+  assert.equal(timeoutJson.status, 504);
+  assert.equal((await timeoutJson.json()).error.code, 'upstream_timeout');
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(timeoutJsonRoute.id)}`, { method: 'DELETE' })).status, 200);
+
+  const timeoutStreamRoute = await addRoute(channelA.id, 'timeout-stream', 1, 'timeout-stream');
+  const timeoutStream = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'timeout-stream', messages: [{ role: 'user', content: 'wait' }], stream: true })
+  });
+  assert.equal(timeoutStream.status, 200);
+  const timeoutReader = timeoutStream.body.getReader();
+  assert.equal((await timeoutReader.read()).done, false);
+  await assert.rejects(timeoutReader.read());
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(timeoutStreamRoute.id)}`, { method: 'DELETE' })).status, 200);
+
   const streamed = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'alpha', messages: [{ role: 'user', content: 'hi' }], stream: true, stream_options: { include_usage: true } })
@@ -509,7 +607,7 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
   const overview = await adminFetch(gatewayUrl, adminKey, '/overview');
   const stats = await overview.json();
   assert.equal(stats.upstreams_total, 5);
-  assert.equal(stats.routes_enabled, 7);
+  assert.equal(stats.routes_enabled, 10);
   assert.equal(stats.keys_enabled, 1);
   assert.equal(stats.requests_24h >= 8, true);
   assert.equal(stats.recent.some((row) => row.public_model === 'shared-model'), true);

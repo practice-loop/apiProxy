@@ -1,5 +1,6 @@
 // SSE writers: consume a normalized chat-chunk event stream and emit Anthropic or OpenAI Responses events.
-import { parseSseFrames, sseFrameData, parseResponsesSse } from './protocol.js';
+import { parseSseFrames, sseFrameData, parseResponsesSse, anthropicChatUsage } from './protocol.js';
+import { readProtocolSseBatches } from './sse.js';
 
 export async function writeWithBackpressure(res, chunk) {
   if (res.destroyed || res.writableEnded) return false;
@@ -35,14 +36,16 @@ export function sseHeaders() {
 // Normalize any supported upstream stream into chat-style deltas.
 export async function pumpUpstream(upstream, protocol, handlers) {
   if (!upstream.body) return { status: 502, usage: null };
-  const decoder = new TextDecoder();
   let buffer = '';
   let usage = null;
+  let anthropicUsage = {};
   const functionCallKeys = new Map();
   const emitChatFrame = async (payload) => {
     const choice = payload?.choices?.[0] ?? {};
     const delta = choice.delta ?? {};
     if (payload?.usage) usage = { prompt_tokens: payload.usage.prompt_tokens ?? 0, completion_tokens: payload.usage.completion_tokens ?? 0 };
+    const reasoning = delta.reasoning_content ?? delta.reasoning;
+    if (typeof reasoning === 'string' && reasoning) await handlers.onReasoning?.(reasoning);
     await handlers.onDelta?.(delta);
     if (choice.finish_reason) await handlers.onFinishReason?.(choice.finish_reason);
   };
@@ -66,23 +69,23 @@ export async function pumpUpstream(upstream, protocol, handlers) {
       const parsed = parseResponsesSse(buffer);
       buffer = parsed.rest;
       for (const event of parsed.events) {
-        if (event.type === 'malformed_upstream_event') continue;
+        if (event.type === 'malformed_upstream_event') throw new Error('Malformed event in upstream Responses SSE');
         if (event.type === 'response.output_text.delta') await handlers.onDelta?.({ content: event.delta ?? '' });
         else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') await handlers.onReasoning?.(event.delta ?? '');
         else if (event.type === 'response.refusal.delta') await handlers.onDelta?.({ refusal: event.delta ?? '' });
         else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
           functionCallKeys.set(event.item.id, event.item.call_id);
+          functionCallKeys.set(event.item.call_id, event.item.call_id);
           await handlers.onToolStart?.(event.item.call_id, event.item.call_id, event.item.name ?? '');
         } else if (event.type === 'response.function_call_arguments.delta') {
           await handlers.onToolArgs?.(functionCallKeys.get(event.item_id) ?? event.item_id, event.delta ?? '');
         } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
           const response = event.response ?? {};
-          const u = response.usage ?? {};
-          usage = { prompt_tokens: u.input_tokens ?? 0, completion_tokens: u.output_tokens ?? 0 };
-          const reason = response.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : 'stop';
-          await handlers.onFinishReason?.(reason);
+          usage = anthropicChatUsage(response.usage ?? {});
           const calls = (response.output ?? []).filter((item) => item.type === 'function_call');
+          const reason = response.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : calls.length ? 'tool_calls' : 'stop';
           for (const call of calls) await handlers.onToolFinal?.(call.call_id, call.name, call.arguments ?? '{}');
+          await handlers.onFinishReason?.(reason);
         } else if (event.type === 'response.failed' || event.type === 'error') {
           throw new Error(event.error?.message ?? 'Responses stream failed');
         }
@@ -99,7 +102,8 @@ export async function pumpUpstream(upstream, protocol, handlers) {
       try { event = JSON.parse(data); } catch { continue; }
       switch (event.type) {
         case 'message_start':
-          usage = { prompt_tokens: event.message?.usage?.input_tokens ?? 0, completion_tokens: 0 };
+          anthropicUsage = { ...anthropicUsage, ...event.message?.usage };
+          usage = anthropicChatUsage(anthropicUsage);
           break;
         case 'content_block_start':
           if (event.content_block?.type === 'tool_use') await handlers.onToolStart?.(event.index ?? 0, event.content_block.id, event.content_block.name);
@@ -111,8 +115,9 @@ export async function pumpUpstream(upstream, protocol, handlers) {
           break;
         case 'message_delta': {
           const stop = event.delta?.stop_reason;
-          await handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
-          if (usage) usage.completion_tokens = event.usage?.output_tokens ?? usage.completion_tokens;
+          if (stop) await handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
+          anthropicUsage = { ...anthropicUsage, ...event.usage };
+          usage = anthropicChatUsage(anthropicUsage);
           break;
         }
         case 'message_stop':
@@ -126,9 +131,10 @@ export async function pumpUpstream(upstream, protocol, handlers) {
     }
   };
   try {
-    for await (const chunk of upstream.body) await consume(decoder.decode(chunk, { stream: true }));
-    await consume(decoder.decode());
-    if (buffer.trim()) await consume(`${buffer}\n\n`);
+    for await (const frames of readProtocolSseBatches(upstream.body, protocol)) for (const frame of frames) {
+      if (protocol === 'openai' && frame.data === '[DONE]') continue;
+      await consume(`data: ${frame.data}\n\n`);
+    }
     return { status: 200, usage };
   } catch (error) {
     return { status: error?.code === 'CLIENT_DISCONNECTED' ? 499 : 502, usage, error };
@@ -205,6 +211,16 @@ export class AnthropicWriter {
     const entry = { index, id, name, args: '', stopped: false };
     this.toolBlocks.set(key, entry);
     await writeSse(this.res, 'content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} } });
+  }
+  async toolFinal(key, id, name, args) {
+    let entry = this.toolBlocks.get(key);
+    if (!entry) {
+      await this.toolStart(key, id, name);
+      entry = this.toolBlocks.get(key);
+    }
+    const final = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+    if (!final.startsWith(entry.args)) throw new Error('Final tool arguments differ from emitted deltas');
+    await this.toolArgs(key, final.slice(entry.args.length));
   }
   async toolArgs(key, partial) {
     const block = this.toolBlocks.get(key);
@@ -311,6 +327,7 @@ export class ResponsesWriter {
       await this.emit({ type: 'response.output_item.added' }, { output_index: this.refusalItem.index, item: { id: this.refusalItem.id, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
       await this.emit({ type: 'response.content_part.added' }, { item_id: this.refusalItem.id, output_index: this.refusalItem.index, content_index: 0, part: { type: 'refusal', refusal: '' } });
     }
+    this.hasRefusal = true;
     this.refusalText = (this.refusalText ?? '') + text;
     await this.emit({ type: 'response.refusal.delta' }, { item_id: this.refusalItem.id, output_index: this.refusalItem.index, content_index: 0, delta: text });
   }
@@ -323,7 +340,7 @@ export class ResponsesWriter {
     await this.emit({ type: 'response.content_part.done' }, { item_id: itemId, output_index: index, content_index: 0, part });
     const item = { id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [part] };
     await this.emit({ type: 'response.output_item.done' }, { output_index: index, item });
-    (this.closedOutput ??= []).push(item);
+    (this.closedOutput ??= [])[index] = item;
     this.textItem = null;
     this.textBuffer = '';
   }
@@ -336,7 +353,7 @@ export class ResponsesWriter {
     await this.emit({ type: 'response.content_part.done' }, { item_id: itemId, output_index: index, content_index: 0, part });
     const item = { id: itemId, type: 'message', status: 'completed', role: 'assistant', content: [part] };
     await this.emit({ type: 'response.output_item.done' }, { output_index: index, item });
-    (this.closedOutput ??= []).push(item);
+    (this.closedOutput ??= [])[index] = item;
     this.refusalItem = null;
     this.refusalText = '';
   }
@@ -357,14 +374,15 @@ export class ResponsesWriter {
     await this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: partial });
   }
   async toolFinal(callId, name, args) {
-    // Anthropic upstream reports final tool JSON; synthesize a tool item when deltas were absent.
-    for (const tool of this.tools.values()) if (tool.call_id === callId) return;
-    await this.toolStart(callId, callId, name);
-    const tool = this.tools.get(callId);
-    if (tool) {
-      tool.args = args;
-      await this.emit({ type: 'response.function_call_arguments.delta' }, { item_id: tool.id, output_index: tool.index, delta: args });
+    let found = [...this.tools.entries()].find(([, entry]) => entry.call_id === callId);
+    if (!found) {
+      await this.toolStart(callId, callId, name);
+      found = [callId, this.tools.get(callId)];
     }
+    const [key, tool] = found;
+    const final = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+    if (!final.startsWith(tool.args)) throw new Error('Final tool arguments differ from emitted deltas');
+    await this.toolArgs(key, final.slice(tool.args.length));
   }
   async flushReasoning() {
     if (!this.reasoningItem || this.reasoningDone) return;
@@ -379,14 +397,14 @@ export class ResponsesWriter {
     await this.start();
     await this.flushReasoning();
     await this.flushRefusal();
-    const output = [...(this.closedOutput ?? [])];
-    if (this.reasoningItem) output.unshift({ id: this.reasoningItem.id, type: 'reasoning', summary: [{ type: 'summary_text', text: this.reasoningBuffer }], status: 'completed' });
+    const output = this.closedOutput ?? [];
+    if (this.reasoningItem) output[this.reasoningItem.index] = { id: this.reasoningItem.id, type: 'reasoning', summary: [{ type: 'summary_text', text: this.reasoningBuffer }], status: 'completed' };
     if (this.textItem) {
       const part = { type: 'output_text', text: this.textBuffer, annotations: [] };
       await this.emit({ type: 'response.output_text.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, text: this.textBuffer, logprobs: [] });
       await this.emit({ type: 'response.content_part.done' }, { item_id: this.textItem.id, output_index: this.textItem.index, content_index: 0, part });
       const item = { id: this.textItem.id, type: 'message', status: 'completed', role: 'assistant', content: [part] };
-      output.push(item);
+      output[this.textItem.index] = item;
       await this.emit({ type: 'response.output_item.done' }, { output_index: this.textItem.index, item });
       this.textItem = null;
       this.textBuffer = '';
@@ -394,15 +412,16 @@ export class ResponsesWriter {
     for (const tool of [...this.tools.values()].sort((a, b) => a.index - b.index)) {
       await this.emit({ type: 'response.function_call_arguments.done' }, { item_id: tool.id, output_index: tool.index, arguments: tool.args || '{}' });
       const item = { id: tool.id, type: 'function_call', status: 'completed', call_id: tool.call_id, name: tool.name, arguments: tool.args || '{}' };
-      output.push(item);
+      output[tool.index] = item;
       await this.emit({ type: 'response.output_item.done' }, { output_index: tool.index, item });
     }
-    const status = reason === 'length' ? 'incomplete' : 'completed';
-    await this.emit({ type: 'response.completed' }, {
+    const incompleteReason = reason === 'length' ? 'max_output_tokens' : reason === 'content_filter' && !this.hasRefusal ? 'content_filter' : null;
+    const status = incompleteReason ? 'incomplete' : 'completed';
+    await this.emit({ type: `response.${status}` }, {
       response: {
-        id: this.id, object: 'response', created_at: this.createdAt, status, model: this.model, output,
+        id: this.id, object: 'response', created_at: this.createdAt, status, model: this.model, output: output.filter(Boolean),
         parallel_tool_calls: true, tool_choice: 'auto', tools: [],
-        ...(status === 'incomplete' ? { incomplete_details: { reason: 'max_output_tokens' } } : { incomplete_details: null }),
+        incomplete_details: incompleteReason ? { reason: incompleteReason } : null,
         usage: { input_tokens: promptTokens ?? 0, output_tokens: outputTokens ?? 0, total_tokens: (promptTokens ?? 0) + (outputTokens ?? 0) }
       }
     });

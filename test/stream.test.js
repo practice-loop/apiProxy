@@ -16,6 +16,49 @@ function eventsFor(res) {
   }).filter(Boolean);
 }
 
+test('Responses pump backfills final-only tool arguments and preserves incomplete terminals', async () => {
+  const payload = { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ type: 'function_call', call_id: 'call_final', name: 'weather', arguments: '{"city":"Paris"}' }], usage: { input_tokens: 4, output_tokens: 2 } } };
+  const body = { async *[Symbol.asyncIterator]() { yield Buffer.from(`event: response.incomplete
+data: ${JSON.stringify(payload)}
+
+`); } };
+  const calls = [];
+  const result = await pumpUpstream({ body }, 'responses', {
+    onToolFinal: (...args) => calls.push(args),
+    onFinishReason: (reason) => calls.push(['finish', reason])
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(calls, [['call_final', 'weather', '{"city":"Paris"}'], ['finish', 'length']]);
+});
+
+test('final-only Responses tool call produces Anthropic tool_use termination with complete JSON', async () => {
+  const payload = { type: 'response.completed', response: { status: 'completed', output: [{ type: 'function_call', call_id: 'call_done', name: 'weather', arguments: '{"city":"Paris"}' }], usage: { input_tokens: 4, output_tokens: 2 } } };
+  const body = { async *[Symbol.asyncIterator]() { yield Buffer.from(`event: response.completed\ndata: ${JSON.stringify(payload)}\n\n`); } };
+  const res = new FakeResponse();
+  const writer = new AnthropicWriter(res, { model: 'public', id: 'msg_final_tool' });
+  let reason = 'stop';
+  const result = await pumpUpstream({ body }, 'responses', {
+    onToolFinal: async (id, name, args) => writer.toolFinal(id, id, name, args),
+    onFinishReason: (value) => { reason = value; }
+  });
+  assert.equal(result.status, 200);
+  assert.equal(reason, 'tool_calls');
+  await writer.finish(reason, 2);
+  const events = eventsFor(res);
+  assert.equal(events.find((event) => event.type === 'message_delta').delta.stop_reason, 'tool_use');
+  assert.equal(events.find((event) => event.type === 'content_block_delta').delta.partial_json, '{"city":"Paris"}');
+});
+test('Responses pump marks EOF without a terminal event as upstream failure', async () => {
+  const payload = { type: 'response.output_text.delta', delta: 'partial' };
+  const body = { async *[Symbol.asyncIterator]() { yield Buffer.from(`event: response.output_text.delta
+data: ${JSON.stringify(payload)}
+
+`); } };
+  const result = await pumpUpstream({ body }, 'responses', { onDelta: () => {} });
+  assert.equal(result.status, 502);
+  assert.match(result.error.message, /without a terminal event/);
+});
+
 test('SSE backpressure pauses upstream reads until the client drains', async () => {
   const res = new FakeResponse();
   let reads = 0;
@@ -70,6 +113,21 @@ test('Anthropic writer closes refusal blocks and Responses writer emits native r
   const responseEvents = eventsFor(responses);
   assert.equal(responseEvents.some((event) => event.type === 'response.refusal.delta' && event.delta === 'Declined'), true);
   assert.equal(responseEvents.some((event) => event.type === 'response.refusal.done' && event.refusal === 'Declined'), true);
+});
+test('Responses writer preserves output indexes, reconciles final tool arguments, and emits incomplete terminal type', async () => {
+  const res = new FakeResponse();
+  const writer = new ResponsesWriter(res, { model: 'public', id: 'resp_order' });
+  await writer.toolStart('call', 'call_1', 'weather');
+  await writer.toolArgs('call', '{"city":');
+  await writer.text('after tool');
+  await writer.toolFinal('call_1', 'weather', '{"city":"Paris"}');
+  await writer.finish('length', 9, 7);
+  const events = eventsFor(res);
+  const terminal = events.find((event) => event.type === 'response.incomplete');
+  assert.ok(terminal);
+  assert.deepEqual(terminal.response.output.map((item) => item.type), ['function_call', 'message']);
+  assert.equal(terminal.response.output[0].arguments, '{"city":"Paris"}');
+  assert.equal(events.some((event) => event.type === 'response.completed'), false);
 });
 test('Anthropic writer assigns unique monotonic indices to multiple tool blocks and following text', async () => {
   const res = new FakeResponse();

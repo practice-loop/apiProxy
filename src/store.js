@@ -375,7 +375,10 @@ export const store = {
     scheduleFlush();
   },
   recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, inputTokens = 0, outputTokens = 0 }) {
-    pendingLogs.push([requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, inputTokens, outputTokens, Date.now()]);
+    if (typeof requestId !== 'string') return;
+    const text = (value) => typeof value === 'string' ? value : null;
+    const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), count(status), count(durationMs), count(inputTokens), count(outputTokens), Date.now()]);
     scheduleFlush();
   },
   flushPending() { flushPending(); },

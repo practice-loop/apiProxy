@@ -1,7 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
 import http2 from 'node:http2';
-import { once } from 'node:events';
 
 class H2Unavailable extends Error {
   constructor() { super('ALPN negotiated http/1.1'); this.name = 'H2Unavailable'; }
@@ -59,6 +58,7 @@ function abortOnce(signal, handler) {
 }
 
 async function http1Request(url, { method, headers, body, signal, tls }) {
+  signal?.throwIfAborted();
   const options = { method, headers, agent: url.protocol === 'http:' ? httpAgent : httpsAgent, ...(tls ?? {}) };
   // Pinned to HTTP/1.1: this path must never negotiate h2 on a socket that only speaks 1.1.
   if (url.protocol === 'https:') options.ALPNProtocols = ['http/1.1'];
@@ -69,9 +69,10 @@ async function http1Request(url, { method, headers, body, signal, tls }) {
       resolve(responseObject(res.statusCode ?? 502, res.headers, res, cleanup));
     });
     const detach = abortOnce(signal, () => {
-      req.destroy(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }));
+      req.destroy(signal.reason);
     });
-    req.on('error', (error) => { detach(); reject(error); });
+    req.on('error', reject);
+    req.once('close', detach);
     if (body) req.write(body);
     req.end();
   });
@@ -92,7 +93,8 @@ function dropsession(pool, entry) {
   if (index !== -1) pool.splice(index, 1);
 }
 
-async function createSession(url, { tls, h2 }, pool) {
+async function createSession(url, { tls, h2, signal }, pool) {
+  signal?.throwIfAborted();
   const connectOptions = { ...(tls ?? {}) };
   if (h2) connectOptions.settings = h2;
   if (!connectOptions.ALPNProtocols) connectOptions.ALPNProtocols = ['h2', 'http/1.1'];
@@ -104,10 +106,10 @@ async function createSession(url, { tls, h2 }, pool) {
   client.on('close', () => {
     entry.closed = true;
     dropsession(pool, entry);
-    for (const fail of [...entry.pending]) fail(new Error('Upstream HTTP/2 session closed'), false);
+    for (const fail of [...entry.pending]) fail(new Error('Upstream HTTP/2 session closed'));
   });
   client.on('error', (error) => {
-    for (const fail of [...entry.pending]) fail(error, false);
+    for (const fail of [...entry.pending]) fail(error);
   });
   client.on('goaway', () => {
     if (entry.active === 0) {
@@ -117,14 +119,37 @@ async function createSession(url, { tls, h2 }, pool) {
       return;
     }
     const gone = new Error('Upstream closed the HTTP/2 connection (GOAWAY)');
-    for (const fail of [...entry.pending]) fail(gone, false);
+    for (const fail of [...entry.pending]) fail(gone);
   });
   try {
-    await once(client, 'connect');
+    await new Promise((resolve, reject) => {
+      let detach = () => {};
+      const finish = (error) => {
+        client.off('connect', onConnect);
+        client.off('error', finish);
+        client.off('close', onClose);
+        detach();
+        if (error) reject(error); else resolve();
+      };
+      const onConnect = () => finish();
+      const onClose = () => finish(new Error('Upstream HTTP/2 session closed during connect'));
+      const onAbort = () => {
+        const reason = signal.reason ?? new Error('Upstream HTTP/2 connection was cancelled');
+        finish(reason);
+        client.socket?.destroy(reason);
+        client.destroy(reason);
+      };
+      client.once('connect', onConnect);
+      client.once('error', finish);
+      client.once('close', onClose);
+      detach = abortOnce(signal, onAbort);
+    });
+    signal?.throwIfAborted();
   } catch (error) {
     entry.closed = true;
     dropsession(pool, entry);
-    client.close();
+    client.destroy(error);
+    client.socket?.destroy(error);
     throw error;
   }
   if (entry.closed) throw new Error('Upstream HTTP/2 session closed during connect');
@@ -174,6 +199,10 @@ async function http2Request(url, options) {
   const session = await acquireSession(url, options, pool);
   // Saturated pool: borrow a fresh HTTP/1.1 connection instead of failing the request.
   if (!session) return http1Request(url, options);
+  if (signal?.aborted) {
+    if (session.dedicated) session.client.destroy();
+    signal.throwIfAborted();
+  }
   const client = session.client;
   const requestHeaders = {
     ':method': method,
@@ -206,39 +235,39 @@ async function http2Request(url, options) {
   };
 
   return new Promise((resolve, reject) => {
-    const fail = (error, retryable) => {
+    const fail = (error) => {
       if (settled) return;
       settled = true;
       session.pending.delete(fail);
-      try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { /* stream already closed */ }
-      if (retryable) error.h2Retryable = true;
       reject(error);
     };
+    let detachAbort = () => {};
     session.pending.add(fail);
-    const detachAbort = abortOnce(signal, () => {
-      fail(Object.assign(new Error('Upstream request aborted'), { name: 'AbortError' }), false);
-    });
-    req.on('close', () => {
+    req.once('close', () => {
       detachAbort();
-      session.pending.delete(fail);
+      fail(new Error('Upstream HTTP/2 stream closed before response headers'));
       release();
     });
-    req.on('response', (resHeaders) => {
+    req.once('response', (resHeaders) => {
+      if (settled) return;
       settled = true;
       session.pending.delete(fail);
       resolve(responseObject(resHeaders[':status'] ?? 502, resHeaders, req, detachAbort));
     });
     req.on('error', (error) => {
-      detachAbort();
-      const retryable = false;
-      if (!settled && isH2ProtocolFailure(error) && session.active <= 1) {
-        session.closed = true;
-        const index = pool.indexOf(session);
-        if (index !== -1) pool.splice(index, 1);
-        try { client.close(); } catch { /* ignore */ }
+      if (!settled && !signal?.aborted && isH2ProtocolFailure(error) && session.active <= 1) {
+        dropsession(pool, session);
+        client.close();
       }
-      fail(error, retryable);
+      fail(error);
     });
+    detachAbort = abortOnce(signal, () => {
+      fail(signal.reason);
+      // Cancel the individual stream, including when its response promise has resolved.
+      req.close(http2.constants.NGHTTP2_CANCEL);
+      req.destroy(signal.reason);
+    });
+    if (signal?.aborted) return;
     if (body) req.write(body);
     req.end();
   });
@@ -259,6 +288,7 @@ export async function requestUpstream(target, options = {}) {
   try {
     return await http2Request(url, options);
   } catch (error) {
+    options.signal?.throwIfAborted();
     if (error instanceof H2Unavailable) {
       h2BrokenOrigins.add(url.origin);
       return http1Request(url, options);

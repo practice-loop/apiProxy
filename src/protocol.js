@@ -77,6 +77,19 @@ export function chatRequestToResponses(body) {
   if (body.response_format?.type === 'json_schema') request.text = { format: { type: 'json_schema', ...(body.response_format.json_schema ?? {}) } };
   return request;
 }
+export function anthropicChatUsage(usage = {}) {
+  const promptTokens = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+  const completionTokens = usage.output_tokens ?? 0;
+  const details = {};
+  if (usage.cache_read_input_tokens) details.cached_tokens = usage.cache_read_input_tokens;
+  if (usage.cache_creation_input_tokens) details.cache_creation_tokens = usage.cache_creation_input_tokens;
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+    ...(Object.keys(details).length ? { prompt_tokens_details: details } : {})
+  };
+}
 function mapUsage(usage = {}) {
   return { prompt_tokens: usage.input_tokens ?? 0, completion_tokens: usage.output_tokens ?? 0, total_tokens: usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)), ...(usage.input_tokens_details ? { prompt_tokens_details: { cached_tokens: usage.input_tokens_details.cached_tokens ?? 0 } } : {}), ...(usage.output_tokens_details ? { completion_tokens_details: { reasoning_tokens: usage.output_tokens_details.reasoning_tokens ?? 0 } } : {}) };
 }
@@ -155,7 +168,8 @@ export function chatRequestToAnthropic(body) {
     }
     if (content.length) messages.push({ role: message.role, content });
   }
-  const maxTokens = body.max_completion_tokens ?? body.max_tokens ?? body.max_output_tokens ?? 1024;
+  const requestedMaxTokens = body.max_completion_tokens ?? body.max_tokens ?? body.max_output_tokens;
+  let maxTokens = requestedMaxTokens ?? 1024;
   if (!Number.isInteger(maxTokens) || maxTokens < 1) throw new UnsupportedFeatureError('max_tokens must be a positive integer');
   let budget = null;
   const reasoningEffort = body.reasoning_effort ?? (typeof body.reasoning === 'object' && body.reasoning ? body.reasoning.effort : undefined);
@@ -165,9 +179,13 @@ export function chatRequestToAnthropic(body) {
   if (!budget && reasoningEffort === 'low') budget = 1024;
   else if (!budget && reasoningEffort === 'medium') budget = 4096;
   else if (!budget && reasoningEffort === 'high') budget = 8192;
-  const request = { model: body.model, max_tokens: budget ? Math.max(maxTokens, budget + 1024) : maxTokens, messages, stream: Boolean(body.stream) };
+  if (budget && requestedMaxTokens !== undefined && budget >= maxTokens) throw new UnsupportedFeatureError('reasoning budget must be smaller than the explicit max_tokens limit');
+  if (budget && requestedMaxTokens === undefined) maxTokens = Math.max(maxTokens, budget + 1);
+  const request = { model: body.model, max_tokens: maxTokens, messages, stream: Boolean(body.stream) };
   if (budget) request.thinking = { type: 'enabled', budget_tokens: budget, ...(typeof body.thinking === 'object' && body.thinking?.display ? { display: body.thinking.display } : {}) };
   const outputConfig = body.output_config && typeof body.output_config === 'object' && !Array.isArray(body.output_config) ? structuredClone(body.output_config) : {};
+  if (body.response_format?.type === 'json_object' && outputConfig.format !== undefined) throw new UnsupportedFeatureError('Conflicting Anthropic output_config.format and Chat response_format');
+  if (body.response_format?.type === 'json_object') outputConfig.format = { type: 'json_schema', schema: { type: 'object' } };
   if (reasoningEffort === 'xhigh' || reasoningEffort === 'max') outputConfig.effort = reasoningEffort;
   if (Object.keys(outputConfig).length) request.output_config = outputConfig;
   if (system.length) request.system = system.join('\n\n');
@@ -190,10 +208,11 @@ export function anthropicToChatCompletion(response, fallbackModel = 'unknown') {
   const reasoning = blocks.filter((block) => block.type === 'thinking' || block.type === 'redacted_thinking').map((block) => block.thinking ?? '').join('');
   const text = blocks.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('');
   const toolCalls = blocks.filter((block) => block.type === 'tool_use').map((block) => ({ id: block.id, type: 'function', function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) } }));
-  const prompt = response.usage?.input_tokens ?? 0; const completion = response.usage?.output_tokens ?? 0;
+  const usage = anthropicChatUsage(response.usage);
+  const prompt = usage.prompt_tokens; const completion = usage.completion_tokens;
   const finish = toolCalls.length ? 'tool_calls' : response.stop_reason === 'max_tokens' ? 'length' : response.stop_reason === 'refusal' ? 'content_filter' : 'stop';
   const isRefusal = finish === 'content_filter';
-  return { id: response.id?.startsWith('chatcmpl-') ? response.id : `chatcmpl-${(response.id ?? 'unknown').replace(/^msg_/, '')}`, object: 'chat.completion', created: response.created_at ? Math.floor(new Date(response.created_at).getTime() / 1000) : Math.floor(Date.now() / 1000), model: response.model ?? fallbackModel, choices: [{ index: 0, message: { role: 'assistant', content: isRefusal ? null : text || null, ...(isRefusal && text ? { refusal: text } : {}), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: finish }], usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: response.usage?.total_tokens ?? prompt + completion } };
+  return { id: response.id?.startsWith('chatcmpl-') ? response.id : `chatcmpl-${(response.id ?? 'unknown').replace(/^msg_/, '')}`, object: 'chat.completion', created: response.created_at ? Math.floor(new Date(response.created_at).getTime() / 1000) : Math.floor(Date.now() / 1000), model: response.model ?? fallbackModel, choices: [{ index: 0, message: { role: 'assistant', content: isRefusal ? null : text || null, ...(isRefusal && text ? { refusal: text } : {}), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: finish }], usage: { ...usage, total_tokens: response.usage?.total_tokens ? usage.prompt_tokens + usage.completion_tokens : usage.total_tokens } };
 }
 export function parseSseFrames(buffer) { const frames = buffer.split(/\r?\n\r?\n/); const rest = frames.pop(); return { frames, rest }; }
 export function sseFrameData(frame) { return frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n'); }
