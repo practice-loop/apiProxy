@@ -465,7 +465,11 @@ export const store = {
     const hourly = Array.from({ length: 24 }, (_, index) => hours.get(firstHour + index * 3600000) ?? { hour: firstHour + index * 3600000, requests: 0, errors: 0 });
     const recent = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms,
       input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all();
-    return { ...counts, requests_24h: requests24h, input_tokens_24h: inputTokens24h, output_tokens_24h: outputTokens24h,
+    const upstreamsPreview = db.prepare(`SELECT u.id, u.name, u.base_url, u.enabled,
+      COUNT(CASE WHEN r.enabled=1 AND u.enabled=1 THEN 1 END) AS effective_routes
+      FROM upstreams u LEFT JOIN model_routes r ON r.upstream_id=u.id
+      GROUP BY u.id ORDER BY u.created_at DESC, u.id LIMIT 5`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled), effective_routes: Number(row.effective_routes) }));
+    return { ...counts, upstreams_preview: upstreamsPreview, requests_24h: requests24h, input_tokens_24h: inputTokens24h, output_tokens_24h: outputTokens24h,
       average_ms: requests24h ? Math.round(durationTotal / requests24h) : 0, hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
   }
 };

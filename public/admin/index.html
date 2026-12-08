@@ -39,7 +39,7 @@
       <header class="topbar">
         <button class="mobile-menu icon-button" id="mobile-menu" aria-label="打开导航">☰</button>
         <div class="breadcrumbs"><span>Relay</span><span class="crumb-slash">/</span><strong id="crumb-title">总览</strong></div>
-        <div class="top-actions"><span class="top-status"><i class="live-dot"></i>控制面已连接</span><button class="icon-button" id="refresh-btn" title="刷新数据" aria-label="刷新数据">↻</button><div class="avatar">R</div></div>
+        <div class="top-actions"><span class="top-status" role="status" aria-live="polite"><i class="live-dot"></i><span id="refresh-status">等待同步</span></span><button class="icon-button" id="refresh-btn" title="刷新数据" aria-label="刷新数据">↻</button><div class="avatar">R</div></div>
       </header>
 
       <div class="content" id="content" aria-live="polite"></div>

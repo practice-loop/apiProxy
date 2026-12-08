@@ -872,7 +872,7 @@ function serveAdmin(res, pathname) {
   const asset = assets.get(pathname); if (!asset) return false;
   try {
     const body = readFileSync(resolve(here, '../public/admin', asset[0]));
-    res.writeHead(200, { 'content-type': asset[1], 'cache-control': asset[0] === 'index.html' ? 'no-store' : 'public, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" });
+    res.writeHead(200, { 'content-type': asset[1], 'cache-control': ['index.html', 'app.js'].includes(asset[0]) ? 'no-store' : 'public, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" });
     res.end(body);
   } catch { json(res, 503, errorBody('Admin UI assets are unavailable', 'service_unavailable')); }
   return true;

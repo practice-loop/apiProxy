@@ -188,7 +188,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const adminScript = await fetch(`${gatewayUrl}/admin/app.js`);
   assert.equal(adminScript.status, 200);
   assert.match(adminScript.headers.get('content-type'), /javascript/);
-  assert.match(await adminScript.text(), /自动识别并补齐末尾 \/v1/);
+  assert.equal(adminScript.headers.get('cache-control'), 'no-store');
+  const adminScriptBody = await adminScript.text();
+  assert.match(adminScriptBody, /REFRESH_INTERVAL_MS = 15000/);
+  assert.match(adminScriptBody, /自动识别并补齐末尾 \/v1/);
   assert.equal((await fetch(`${gatewayUrl}/admin/api/overview`)).status, 401);
   const rejected = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
   assert.equal(rejected.status, 401);
@@ -605,7 +608,11 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal('stream_options' in seen.at(-1).body, false);
 
   const overview = await adminFetch(gatewayUrl, adminKey, '/overview');
-  const stats = await overview.json();
+  const overviewBody = await overview.json();
+  assert.equal(Array.isArray(overviewBody.upstreams_preview), true);
+  assert.equal(overviewBody.upstreams_preview.length, 5);
+  assert.equal(overviewBody.upstreams_preview.find((item) => item.id === rawChannel.id).effective_routes, 1);
+  const stats = overviewBody;
   assert.equal(stats.upstreams_total, 5);
   assert.equal(stats.routes_enabled, 10);
   assert.equal(stats.keys_enabled, 1);

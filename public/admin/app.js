@@ -6,7 +6,13 @@ const SEARCH_FIELDS = {
   routes: ['public_model', 'upstream_name', 'upstream_model'],
   keys: ['name', 'prefix']
 };
-const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
+const REFRESH_INTERVAL_MS = 15000;
+let refreshSequence = 0;
+let activeRefreshController = null;
+let lastSuccessfulRefresh = 0;
+let refreshInterval = null;
+const refreshStatus = document.querySelector('#refresh-status');
+const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
 const content = document.querySelector('#content');
 const authBackdrop = document.querySelector('#auth-backdrop');
 const modalBackdrop = document.querySelector('#modal-backdrop');
@@ -69,30 +75,81 @@ async function api(path, options = {}) {
     sessionStorage.removeItem('relayAdminToken');
     setAuthVisible(true);
   }
-  if (!response.ok) throw new Error(data.error?.message || `请求失败 (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(data.error?.message || `请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
+function setRefreshStatus(text) { if (refreshStatus) refreshStatus.textContent = text; }
+function renderInitialLoading() {
+  content.innerHTML = '<section class="panel" aria-live="polite"><div class="panel-title">正在读取控制台数据</div><p class="panel-subtitle">首次加载完成后会自动定时同步。</p><div class="skeleton-line"></div><div class="skeleton-line"></div></section>';
+}
+function renderInitialLoadError(message) {
+  content.innerHTML = `<section class="panel"><div class="panel-title">控制台数据加载失败</div><p class="panel-subtitle">${esc(message)}</p><button class="button button-primary button-small" data-action="retry-load">重新加载</button></section>`;
+}
 async function refreshData({ render = true } = {}) {
+  const sequence = ++refreshSequence;
+  activeRefreshController?.abort();
+  const controller = new AbortController();
+  activeRefreshController = controller;
+  setRefreshStatus('正在同步');
   const listPage = ['upstreams', 'routes', 'keys'].includes(state.page) ? state.page : null;
-  const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`);
+  const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`, { signal: controller.signal });
   const supportKey = listPage === 'routes' ? 'upstreams' : listPage === 'upstreams' ? 'routes' : null;
-  const [overview, requests, currentList, supportList] = await Promise.all([
-    api('/overview'), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`),
-    listPage ? loadList(listPage) : Promise.resolve(null),
-    supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null)
-  ]);
-  state.overview = overview;
-  if (listPage) {
-    state[listPage] = currentList.data;
-    state.listResults[listPage] = currentList;
-    state.searchIndex[listPage] = currentList.data.map((item) => SEARCH_FIELDS[listPage].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
+  try {
+    const [overview, requests, currentList, supportList] = await Promise.all([
+      api('/overview', { signal: controller.signal }), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`, { signal: controller.signal }),
+      listPage ? loadList(listPage) : Promise.resolve(null),
+      supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null)
+    ]);
+    if (sequence !== refreshSequence) return false;
+    state.overview = overview;
+    if (listPage) {
+      state[listPage] = currentList.data;
+      state.listResults[listPage] = currentList;
+      state.searchIndex[listPage] = currentList.data.map((item) => SEARCH_FIELDS[listPage].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
+    }
+    if (supportKey && supportList) state[supportKey] = supportList.data;
+    state.requests = requests;
+    state.loaded = true;
+    lastSuccessfulRefresh = Date.now();
+    setRefreshStatus(`更新于 ${timeFormatter.format(new Date(lastSuccessfulRefresh))}`);
+    document.querySelector('#nav-upstreams').textContent = overview.upstreams_total ?? 0;
+    document.querySelector('#nav-routes').textContent = overview.routes_enabled ?? 0;
+    document.querySelector('#nav-keys').textContent = overview.keys_enabled ?? 0;
+    if (render) renderPage();
+    return true;
+  } catch (error) {
+    if (sequence === refreshSequence && error.name !== 'AbortError') {
+      setRefreshStatus('同步失败');
+      if (!state.loaded) renderInitialLoadError(error.message);
+    }
+    throw error;
+  } finally {
+    if (activeRefreshController === controller) activeRefreshController = null;
   }
-  if (supportKey && supportList) state[supportKey] = supportList.data;
-  state.requests = requests;
-  document.querySelector('#nav-upstreams').textContent = overview.upstreams_total ?? 0;
-  document.querySelector('#nav-routes').textContent = overview.routes_enabled ?? 0;
-  document.querySelector('#nav-keys').textContent = overview.keys_enabled ?? 0;
-  if (render) renderPage();
+}
+async function navigatePage(page) {
+  state.page = page;
+  document.querySelector('#sidebar').classList.remove('open');
+  document.querySelector('.mobile-overlay')?.classList.remove('open');
+  if (!state.token) { renderPage(); return; }
+  try { await refreshData(); }
+  catch (error) { if (error.name !== 'AbortError' && state.loaded) toast(error.message, 'error'); }
+}
+function autoRefreshIfStale(force = false) {
+  const editing = modalBackdrop && !modalBackdrop.classList.contains('hidden')
+    || content.contains(document.activeElement) && document.activeElement.matches('input, textarea, select, button, a');
+  if (!document.hidden && state.token && !activeRefreshController && !editing && (force || Date.now() - lastSuccessfulRefresh >= REFRESH_INTERVAL_MS)) {
+    refreshData().catch(() => {});
+  }
+}
+function startAutoRefresh() {
+  clearInterval(refreshInterval);
+  if (!state.token) return;
+  refreshInterval = setInterval(() => autoRefreshIfStale(true), REFRESH_INTERVAL_MS);
 }
 async function refreshList(key = state.page) {
   const serial = (state.listRequestSeq[key] ?? 0) + 1;
@@ -115,7 +172,7 @@ function emptyState(icon, title, detail, button = '') {
 }
 function renderOverview() {
   const overview = state.overview || {};
-  const upstreams = state.upstreams.slice(0, 5);
+  const upstreams = overview.upstreams_preview ?? state.upstreams.slice(0, 5);
   const recent = state.requests?.data || [];
   const recentPage = state.requests;
   const inputTokens = Number(overview.input_tokens_24h || 0);
@@ -145,7 +202,7 @@ function renderOverview() {
     <section class="panel trend-panel"><div class="panel-header"><div><div class="panel-title">24 小时请求趋势</div><div class="panel-subtitle">每小时调用次数 · 本地时间</div></div><div class="trend-kpis"><span>成功率 <strong>${totalStatus ? (status.success / totalStatus * 100).toFixed(1) : '—'}${totalStatus ? '%' : ''}</strong></span><span>平均耗时 <strong>${fmtNumber(overview.average_ms)} ms</strong></span></div></div><div class="hour-chart" role="img" aria-label="最近24小时每小时请求量，峰值 ${peak} 次">${trend}</div><div class="hour-labels"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div></section>
     <section class="overview-grid">
       <article class="panel"><div class="panel-header"><div><div class="panel-title">上游渠道</div><div class="panel-subtitle">已登记渠道及其启用状态</div></div><button class="text-link" data-page="upstreams">管理渠道 →</button></div>
-        ${upstreams.length ? `<div class="status-list">${upstreams.map((item) => `<div class="status-row"><div class="provider"><span class="provider-mark">${esc(item.name.slice(0, 1).toUpperCase())}</span><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.base_url)}</small></div></div><span class="route-count">${state.routes.filter((route) => route.upstream_id === item.id && route.effective_enabled).length} routes</span>${badge(item.enabled)}</div>`).join('')}</div>` : emptyState('⇄', '还没有上游渠道', '添加渠道后即可配置模型别名与分发权重。', '<button class="button button-primary button-small" data-action="add-upstream">添加上游</button>')}
+        ${upstreams.length ? `<div class="status-list">${upstreams.map((item) => `<div class="status-row"><div class="provider"><span class="provider-mark">${esc(item.name.slice(0, 1).toUpperCase())}</span><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.base_url)}</small></div></div><span class="route-count">${item.effective_routes ?? state.routes.filter((route) => route.upstream_id === item.id && route.effective_enabled).length} routes</span>${badge(item.enabled)}</div>`).join('')}</div>` : emptyState('⇄', '还没有上游渠道', '添加渠道后即可配置模型别名与分发权重。', '<button class="button button-primary button-small" data-action="add-upstream">添加上游</button>')}
       </article>
       <article class="panel"><div class="panel-header"><div><div class="panel-title">请求用量</div><div class="panel-subtitle">最近 24 小时记录的请求量</div></div><span class="badge badge-on">本地统计</span></div>
         <div class="traffic-card"><div class="traffic-total">${fmtNumber(overview.requests_24h)}</div><div class="traffic-caption">次请求 · ${fmtNumber(tokenTotal)} tokens</div><div class="usage-legend"><span>输入 ${fmtNumber(inputTokens)}</span><span>输出 ${fmtNumber(outputTokens)}</span></div><div class="usage-track" aria-label="输入 token 占比 ${inputShare}%"><span style="width:${inputShare}%"></span></div></div>
@@ -384,7 +441,7 @@ async function removeItem(path, label, successMessage) {
 }
 function showLoginError(message) { document.querySelector('#auth-error').textContent = message; }
 
-document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => { state.page = item.dataset.page; renderPage(); document.querySelector('#sidebar').classList.remove('open'); document.querySelector('.mobile-overlay')?.classList.remove('open'); }));
+document.querySelectorAll('.nav-item').forEach((item) => item.addEventListener('click', () => { void navigatePage(item.dataset.page); }));
 document.querySelector('#auth-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const username = document.querySelector('#admin-username').value.trim();
@@ -395,11 +452,25 @@ document.querySelector('#auth-form').addEventListener('submit', async (event) =>
     state.token = password;
     sessionStorage.setItem('relayAdminToken', state.token);
     document.querySelector('#admin-token').value = '';
-    await refreshData(); setAuthVisible(false);
+    setAuthVisible(false);
+    renderInitialLoading();
+    try { await refreshData(); startAutoRefresh(); }
+    catch (error) {
+      if (!state.token) return;
+      setAuthVisible(false);
+      if (!state.loaded) renderInitialLoadError(error.message);
+      startAutoRefresh();
+    }
   }
   catch (error) { state.token = ''; sessionStorage.removeItem('relayAdminToken'); showLoginError(error.message); }
 });
-document.querySelector('#refresh-btn').addEventListener('click', async () => { try { await refreshData(); toast('数据已刷新'); } catch (error) { toast(error.message, 'error'); } });
+document.querySelector('#refresh-btn').addEventListener('click', async () => {
+  const button = document.querySelector('#refresh-btn');
+  button.disabled = true;
+  try { await refreshData(); toast('数据已刷新'); }
+  catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); }
+  finally { button.disabled = false; }
+});
 document.querySelector('#modal-close').addEventListener('click', closeModal);
 modalBackdrop.addEventListener('click', (event) => { if (event.target === modalBackdrop || event.target.closest('[data-close]')) closeModal(); });
 document.querySelector('#mobile-menu').addEventListener('click', () => {
@@ -416,10 +487,11 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     return;
   }
   const navButton = event.target.closest('[data-page]');
-  if (navButton) { state.page = navButton.dataset.page; if (['upstreams', 'routes', 'keys'].includes(state.page)) await refreshData(); else renderPage(); return; }
+  if (navButton) { void navigatePage(navButton.dataset.page); return; }
   const button = event.target.closest('[data-action]');
   if (!button) return;
   const { action, id } = button.dataset;
+  if (action === 'retry-load') { try { await refreshData(); } catch (error) { toast(error.message, 'error'); } return; }
   const upstream = state.upstreams.find((item) => item.id === id);
   const route = state.routes.find((item) => item.id === id);
   const key = state.keys.find((item) => item.id === id);
@@ -521,9 +593,17 @@ document.querySelector('#content').addEventListener('input', (event) => {
   }, 220);
 });
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
+document.addEventListener('visibilitychange', autoRefreshIfStale);
+window.addEventListener('focus', autoRefreshIfStale);
 
 if (state.token) {
-  refreshData().then(() => setAuthVisible(false)).catch((error) => { state.token = ''; sessionStorage.removeItem('relayAdminToken'); setAuthVisible(true); showLoginError(error.message); });
+  renderInitialLoading();
+  refreshData().then(() => { setAuthVisible(false); startAutoRefresh(); }).catch((error) => {
+    if (!state.token) { setAuthVisible(true); showLoginError(error.message); return; }
+    setAuthVisible(false);
+    if (!state.loaded) renderInitialLoadError(error.message);
+    startAutoRefresh();
+  });
 } else {
   setAuthVisible(true);
   renderPage();
