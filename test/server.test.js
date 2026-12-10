@@ -338,7 +338,15 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   const testAliases = ['responses-native-alias', 'responses-native-error', 'responses-native-retry'];
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  // An aliased upstream model no longer leaks its raw discovered name.
+  const rawNameHidden = await fetch(`${gatewayUrl}/v1/models/claude-native`, { headers: { authorization: `Bearer ${clientKey.token}` } });
+  assert.equal(rawNameHidden.status, 404);
+  const rawNameDenied = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'model-a', messages: [{ role: 'user', content: 'raw name denied' }] })
+  });
+  assert.equal(rawNameDenied.status, 403);
 
   // A key created without model selection follows every current and future enabled route.
   const unrestrictedResponse = await adminFetch(gatewayUrl, adminKey, '/keys', { method: 'POST', body: JSON.stringify({ name: 'all models', models: [] }) });
@@ -346,10 +354,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
   const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'later-model', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
   assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
@@ -515,7 +523,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'claude-native', 'model-a', 'model-a-mini', 'model-b', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const discoveredModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
   assert.equal(discoveredModel.status, 200);
 
