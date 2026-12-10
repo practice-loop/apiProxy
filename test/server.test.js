@@ -338,7 +338,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   const testAliases = ['responses-native-alias', 'responses-native-error', 'responses-native-retry'];
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   // An aliased upstream model no longer leaks its raw discovered name.
   const rawNameHidden = await fetch(`${gatewayUrl}/v1/models/claude-native`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.equal(rawNameHidden.status, 404);
@@ -354,10 +354,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
   const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
   assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
@@ -369,11 +369,15 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(bulkUnrestricted.data[0].id)}`, { method: 'DELETE' })).status, 200);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(unrestrictedKey.id)}`, { method: 'DELETE' })).status, 200);
 
+  // Discovered upstream model IDs are internal: they are not listed and not routable.
   const discoveredCall = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'discovered route works' }] })
+    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'raw discovered name must be denied' }] })
   });
-  assert.equal(discoveredCall.status, 200);
+  assert.equal(discoveredCall.status, 403);
+  assert.equal((await discoveredCall.json()).error.code, 'model_route_required');
+  const discoveredDetail = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: `Bearer ${clientKey.token}` } });
+  assert.equal(discoveredDetail.status, 404);
   const deniedModel = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'alpha', messages: [{ role: 'user', content: 'denied' }] })
@@ -523,20 +527,14 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'claude-haiku', 'model-a-mini', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const discoveredModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
-  assert.equal(discoveredModel.status, 200);
-
+  assert.equal(discoveredModel.status, 404);
   const autoRouted = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'openai-second', messages: [{ role: 'user', content: 'no route needed' }] })
+    body: JSON.stringify({ model: 'claude-haiku', messages: [{ role: 'user', content: 'no route means no access' }] })
   });
-  const autoCompletion = await autoRouted.json();
-  assert.equal(autoRouted.status, 200);
-  assert.equal(autoCompletion.model, 'openai-second');
-  assert.equal(seen.at(-1).url, '/v1/chat/completions');
-  assert.equal(seen.at(-1).authorization, 'Bearer openai-native-secret');
-  assert.equal(seen.at(-1).body.model, 'openai-second');
+  assert.equal(autoRouted.status, 403);
 
   const unroutedPassthrough = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },

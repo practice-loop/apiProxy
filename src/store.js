@@ -158,7 +158,6 @@ if (!apiKeyColumns.includes('secret_enc')) db.exec('ALTER TABLE api_keys ADD COL
 
 const safeUpstream = (row) => row ? ({
   id: row.id, name: row.name, base_url: row.base_url, protocol: row.protocol ?? 'responses',
-  auto_route: row.auto_route === undefined ? true : Boolean(row.auto_route),
   fingerprint: row.fingerprint ?? 'auto',
   extra_headers: row.extra_headers ? JSON.parse(row.extra_headers) : null,
   request_passthrough: row.request_passthrough ? JSON.parse(row.request_passthrough) : null,
@@ -189,13 +188,13 @@ export const store = {
   getUpstream(id) {
     return db.prepare('SELECT * FROM upstreams WHERE id = ?').get(id) ?? null;
   },
-  createUpstream({ id, name, baseUrl, protocol, encryptedKey, enabled, autoRoute = true, fingerprint = 'auto', extraHeaders = null, requestPassthrough = null, privacyConfig = null }) {
+  createUpstream({ id, name, baseUrl, protocol, encryptedKey, enabled, autoRoute = false, fingerprint = 'auto', extraHeaders = null, requestPassthrough = null, privacyConfig = null }) {
     const now = Date.now();
     db.prepare('INSERT INTO upstreams(id, name, base_url, protocol, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config, api_key_enc, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, name, baseUrl, protocol, Number(autoRoute), fingerprint, extraHeaders ? JSON.stringify(extraHeaders) : null, requestPassthrough ? JSON.stringify(requestPassthrough) : null, privacyConfig ? JSON.stringify(privacyConfig) : null, encryptedKey, Number(enabled), now, now);
     return safeUpstream(this.getUpstream(id));
   },
-  updateUpstream(id, { name, baseUrl, protocol, encryptedKey, enabled, autoRoute = true, fingerprint = 'auto', extraHeaders = null, requestPassthrough = null, privacyConfig = null }) {
+  updateUpstream(id, { name, baseUrl, protocol, encryptedKey, enabled, autoRoute = false, fingerprint = 'auto', extraHeaders = null, requestPassthrough = null, privacyConfig = null }) {
     const now = Date.now();
     if (encryptedKey) {
       db.prepare('UPDATE upstreams SET name=?, base_url=?, protocol=?, auto_route=?, fingerprint=?, extra_headers=?, request_passthrough=?, privacy_config=?, api_key_enc=?, enabled=?, updated_at=? WHERE id=?')
@@ -238,6 +237,9 @@ export const store = {
   },
   hasRouteTriple(publicModel, upstreamId, upstreamModel) {
     return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE public_model=? AND upstream_id=? AND upstream_model=?').get(publicModel, upstreamId, upstreamModel));
+  },
+  hasUpstreamModelRoute(modelId) {
+    return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE upstream_model=? LIMIT 1').get(modelId));
   },
   replaceDiscoveredModels(upstreamId, models) {
     const now = Date.now();
@@ -297,35 +299,14 @@ export const store = {
       ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`).run(key, value, Date.now());
   },
   listPublicModels() {
-    return db.prepare(`SELECT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+    // Only explicitly configured aliases are advertised; discovered upstream model IDs stay internal.
+    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
       WHERE r.enabled=1 AND u.enabled=1
-      UNION SELECT d.model_id AS id FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
-      WHERE u.enabled=1 AND u.auto_route=1 AND NOT EXISTS (SELECT 1 FROM model_routes r WHERE r.public_model=d.model_id)
-      AND NOT EXISTS (SELECT 1 FROM model_routes ar JOIN upstreams au ON au.id=ar.upstream_id
-        WHERE ar.upstream_model=d.model_id AND ar.enabled=1 AND au.enabled=1)
       ORDER BY id`).all().map((row) => row.id);
   },
   hasPublicModel(modelId) {
-    const explicit = db.prepare('SELECT 1 FROM model_routes WHERE public_model=? LIMIT 1').get(modelId);
-    if (explicit) return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+    return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
       WHERE r.public_model=? AND r.enabled=1 AND u.enabled=1 LIMIT 1`).get(modelId));
-    return Boolean(db.prepare(`SELECT 1 FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
-      WHERE d.model_id=? AND u.enabled=1 AND u.auto_route=1
-      AND NOT EXISTS (SELECT 1 FROM model_routes ar JOIN upstreams au ON au.id=ar.upstream_id
-        WHERE ar.upstream_model=d.model_id AND ar.enabled=1 AND au.enabled=1) LIMIT 1`).get(modelId));
-  },
-  listAutoRouteUpstreams(skipUpstreamId = null) {
-    const rows = db.prepare(`SELECT id, name, base_url, protocol, api_key_enc, enabled, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config FROM upstreams
-      WHERE enabled=1 AND auto_route=1 ORDER BY id`).all();
-    return skipUpstreamId ? rows.filter((row) => row.id !== skipUpstreamId) : rows;
-  },
-  findAutoRouteUpstreamsForModel(modelId) {
-    return db.prepare(`SELECT u.id, u.name, u.base_url, u.protocol, u.api_key_enc, u.enabled, u.auto_route, u.fingerprint, u.extra_headers, u.request_passthrough, u.privacy_config
-      FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
-      WHERE d.model_id=? AND u.enabled=1 AND u.auto_route=1
-      AND NOT EXISTS (SELECT 1 FROM model_routes ar JOIN upstreams au ON au.id=ar.upstream_id
-        WHERE ar.upstream_model=d.model_id AND ar.enabled=1 AND au.enabled=1)
-      ORDER BY u.id`).all(modelId);
   },
   isDiscoveredAnywhere(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));

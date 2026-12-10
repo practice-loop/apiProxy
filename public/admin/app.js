@@ -221,11 +221,11 @@ function renderUpstreams() {
   const result = state.listResults.upstreams ?? { total: 0, page: 1, page_size: 10 };
   const rows = items.map((item) => {
     const routed = state.routes.filter((route) => route.upstream_id === item.id).length;
-    return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)} · ${item.privacy_config?.enabled ? '自动脱敏开启' : '自动脱敏关闭'}</small></div></td><td>${badge(item.enabled)}</td><td><button class="action-button" data-action="toggle-upstream" data-id="${esc(item.id)}" data-enabled="${!item.enabled}">${item.enabled ? '停用渠道' : '启用渠道'}</button>${item.auto_route ? '<span class="badge badge-on">自动路由</span>' : '<span class="badge badge-off">仅显式路由</span>'}</td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="select-import-models" data-id="${esc(item.id)}">选择导入</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
+    return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)} · ${item.privacy_config?.enabled ? '自动脱敏开启' : '自动脱敏关闭'}</small></div></td><td>${badge(item.enabled)}</td><td><button class="action-button" data-action="toggle-upstream" data-id="${esc(item.id)}" data-enabled="${!item.enabled}">${item.enabled ? '停用渠道' : '启用渠道'}</button></td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个候选模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="select-import-models" data-id="${esc(item.id)}">选择导入</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
   }).join('');
   return `${heading('上游渠道', '维护上游地址、凭据与渠道开关；模型列表从上游自动拉取，可一键导入为路由。', action)}
       <div class="table-card"><div class="table-toolbar"><div><h2>渠道列表 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>凭据使用 AES-256-GCM 加密后保存在本地 SQLite 数据库中。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.upstreams ?? '')}" placeholder="搜索名称或地址" aria-label="搜索上游"></label></div>
-        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>渠道</th><th>状态</th><th>渠道开关 / 自动路由</th><th>凭据</th><th>模型</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的渠道</td></tr>'}</tbody></table></div>${serverPager('upstreams', result)}` : emptyState('⇄', '添加你的第一个上游', '保存后会向上游 /models 自动拉取模型列表，再点“导入所选”生成路由。', '<button class="button button-primary button-small" data-action="add-upstream">配置上游渠道</button>')}
+        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>渠道</th><th>状态</th><th>渠道开关</th><th>凭据</th><th>模型</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的渠道</td></tr>'}</tbody></table></div>${serverPager('upstreams', result)}` : emptyState('⇄', '添加你的第一个上游', '保存后会向上游 /models 自动拉取模型列表，再点“导入所选”生成路由。', '<button class="button button-primary button-small" data-action="add-upstream">配置上游渠道</button>')}
     </div>
     <div class="panel" style="margin-top:15px"><div class="panel-title">分发方式</div><div class="panel-subtitle">同一公开模型绑定多个启用路由后，网关按权重执行平滑加权轮询。修改渠道或路由开关后即时生效，不需重启。</div></div>`;
 }
@@ -303,7 +303,6 @@ function upstreamForm(item = null) {
     <label class="field"><span class="field-label">模型列表（可选，逗号或换行分隔）</span><textarea name="models" placeholder="留空则保存后自动请求上游 /models">${esc(item?.models_hint ?? '')}</textarea><span class="field-hint">上游没有 /models 时，把模型 ID 粘进来，保存后会直接批量生成路由。</span></label>
     <label class="field"><span class="field-label">上游 API Key ${editing ? '（留空保持不变）' : ''}</span><input name="api_key" type="password" autocomplete="new-password" ${editing ? '' : 'required'} placeholder="${editing ? '••••••••••••••（已加密保存）' : 'sk-…'}"><span class="field-hint">凭据加密保存，不会在列表或编辑表单中回显。</span></label>
     <label class="check-row"><input type="checkbox" name="enabled" ${item?.enabled !== false ? 'checked' : ''}> 启用此上游参与路由</label>
-    <label class="check-row"><input type="checkbox" name="auto_route" ${item?.auto_route !== false ? 'checked' : ''}> 自动路由未映射模型（免配置，直接把客户端模型名透传给上游）</label>
     <label class="field"><span class="field-label">客户端指纹伪装</span>
       <select name="fingerprint">${['auto','passthrough','codex','claude-code','opencode','zcode','deepseek','hermes','minis','workbuddy','cursor','pi','qoder','kilo','cline','roo','trae','copilot','grok','chrome','node'].map((name) => `<option value="${name}" ${(item?.fingerprint ?? 'auto') === name ? 'selected' : ''}>${FINGERPRINT_LABELS[name] ?? name}</option>`).join('')}</select>
       <span class="field-hint">按选定客户端伪装 User-Agent、originator、anthropic-beta 等请求头与 TLS/HTTP2 握手特征。auto 透传当前客户端的 UA。</span>
@@ -319,7 +318,7 @@ function upstreamForm(item = null) {
       catch { throw new Error('附加请求头必须是合法 JSON 对象'); }
       if (!extraHeaders || typeof extraHeaders !== 'object' || Array.isArray(extraHeaders)) throw new Error('附加请求头必须是 JSON 对象');
     }
-    const body = { name: formData.get('name'), protocol: formData.get('protocol'), base_url: formData.get('base_url'), api_key: formData.get('api_key'), enabled: formData.has('enabled'), auto_route: formData.has('auto_route'), fingerprint: formData.get('fingerprint'), extra_headers: extraHeaders, privacy_enabled: formData.has('privacy_enabled') };
+    const body = { name: formData.get('name'), protocol: formData.get('protocol'), base_url: formData.get('base_url'), api_key: formData.get('api_key'), enabled: formData.has('enabled'), fingerprint: formData.get('fingerprint'), extra_headers: extraHeaders, privacy_enabled: formData.has('privacy_enabled') };
     const manual = String(formData.get('models') ?? '').split(/[,\n\r]/).map((value) => value.trim()).filter(Boolean);
     const saved = await api(editing ? `/upstreams/${encodeURIComponent(item.id)}` : '/upstreams', { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
     closeModal();
@@ -499,7 +498,7 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     if (action === 'add-upstream') upstreamForm();
     if (action === 'discover-models' && upstream) {
       const result = await api(`/upstreams/${encodeURIComponent(id)}/discover`, { method: 'POST' });
-      await refreshData(); toast(`已拉取 ${result.count} 个模型`);
+      await refreshData(); toast(`已拉取 ${result.count} 个候选模型，导入为路由后客户端才可见`);
     }
     if (action === 'import-models' && upstream) {
       if (!window.confirm(`为“${upstream.name}”导入全部已发现模型并生成路由？已存在的路由会自动跳过。`)) return;

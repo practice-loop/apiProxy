@@ -209,18 +209,7 @@ function pickRoute(model, identity) {
   else if (identity.legacy && config.legacyModels.includes(model)) {
     const legacy = legacyRoute(model);
     if (legacy) return legacy;
-  } else {
-    const matched = store.findAutoRouteUpstreamsForModel(model);
-    if (!matched.length) return null;
-    const candidates = matched.map((upstream) => ({
-      id: `auto:${upstream.id}`, upstream_id: upstream.id, upstream_name: upstream.name,
-      upstream_base_url: upstream.base_url, upstream_protocol: upstream.protocol, protocol: upstream.protocol,
-      upstream_api_key_enc: upstream.api_key_enc, upstream_model: model, weight: 1, auto: true,
-      fingerprint: upstream.fingerprint, extra_headers: upstream.extra_headers,
-      privacy_config: parsePrivacyColumn(upstream.privacy_config)
-    }));
-    selected = selectWeightedRoute(`auto:${model}`, candidates);
-  }
+  } else return null;
   if (selected) selected.privacy_config = parsePrivacyColumn(selected.privacy_config);
   return selected;
 }
@@ -355,7 +344,7 @@ async function handleChat(req, res, requestId, identity) {
     const known = store.hasModelRoutes(input.model) || store.hasPublicModel(input.model) || (identity.legacy && config.legacyModels.includes(input.model));
     const status = 403;
     log(status);
-    return json(res, status, modelRouteError(input.model, known));
+    return json(res, status, modelRouteError(input.model, known, !known && upstreamModelOnly(input.model)));
   }
   const protocol = selected.protocol ?? 'responses'; let payload;
   try { payload = makeProviderRequest(selected, input, '/chat/completions'); } catch (error) { log(400); return json(res, 400, errorBody(error.message, 'invalid_request_error')); }
@@ -412,9 +401,13 @@ async function handleChat(req, res, requestId, identity) {
   } finally { abort.cleanup(); }
 }
 
-function modelRouteError(model, configured) {
-  return configured ? errorBody(`Model '${model}' is configured but has no enabled route`, 'invalid_request_error', 'model_route_unavailable')
-    : errorBody(`Model '${model}' is not available to this key`, 'permission_error', 'model_access_denied');
+function modelRouteError(model, configured, upstreamOnly = false) {
+  if (configured) return errorBody(`Model '${model}' is configured but has no enabled route`, 'invalid_request_error', 'model_route_unavailable');
+  if (upstreamOnly) return errorBody(`Model '${model}' is an upstream model ID; only configured route aliases are exposed. Create a model route to call it.`, 'invalid_request_error', 'model_route_required');
+  return errorBody(`Model '${model}' is not available to this key`, 'permission_error', 'model_access_denied');
+}
+function upstreamModelOnly(model) {
+  return store.isDiscoveredAnywhere(model) || store.hasUpstreamModelRoute(model);
 }
 function anthropicFailBody(message, type = 'invalid_request_error') {
   return { type: 'error', error: { type, message } };
@@ -511,7 +504,7 @@ async function handleInbound(req, res, requestId, identity, format) {
     const explicit = store.hasModelRoutes(input.model);
     const known = explicit || store.hasPublicModel(input.model) || (identity.legacy && config.legacyModels.includes(input.model));
     const status = 403;
-    const { error } = modelRouteError(input.model, known);
+    const { error } = modelRouteError(input.model, known, !known && upstreamModelOnly(input.model));
     log(status);
     return failJson(res, format, status, error.message, error.type, error.code);
   }
@@ -640,7 +633,6 @@ function parseUpstreamInput(body, existing = null) {
   const baseUrl = normalizeBaseUrl(body.base_url, protocol);
   const key = typeof body.api_key === 'string' ? body.api_key.trim() : '';
   if (!existing && !key) throw apiError(400, 'api_key is required when creating an upstream', 'api_key_required');
-  const autoRoute = body.auto_route === undefined ? (existing ? Boolean(existing.auto_route ?? 1) : true) : parseEnabled(body.auto_route);
   const fingerprint = body.fingerprint === undefined ? (existing?.fingerprint ?? 'auto') : String(body.fingerprint).trim().toLowerCase();
   if (!PROFILE_NAMES.includes(fingerprint)) throw apiError(400, `fingerprint must be one of: ${PROFILE_NAMES.join(', ')}`, 'invalid_fingerprint');
   let extraHeaders = parseJsonColumn(existing?.extra_headers);
@@ -656,7 +648,7 @@ function parseUpstreamInput(body, existing = null) {
     ? (existing ? (existing.privacy_config ? parseJsonColumn(existing.privacy_config)?.enabled !== false : false) : true)
     : parseEnabled(body.privacy_enabled);
   const privacyConfig = { enabled: privacyEnabled, action: 'mask', builtin: true };
-  return { name, baseUrl, protocol, encryptedKey: key ? secretBox.encrypt(key) : null, enabled: parseEnabled(body.enabled, existing ? Boolean(existing.enabled) : true), autoRoute, fingerprint, extraHeaders, requestPassthrough: null, privacyConfig };
+  return { name, baseUrl, protocol, encryptedKey: key ? secretBox.encrypt(key) : null, enabled: parseEnabled(body.enabled, existing ? Boolean(existing.enabled) : true), fingerprint, extraHeaders, requestPassthrough: null, privacyConfig };
 }
 function parseRouteInput(body) {
   body = requireObject(body);
