@@ -188,6 +188,49 @@ export const store = {
   getUpstream(id) {
     return db.prepare('SELECT * FROM upstreams WHERE id = ?').get(id) ?? null;
   },
+  exportConfiguration() {
+    const upstreams = db.prepare(`SELECT id, name, base_url, protocol, enabled, fingerprint, extra_headers, privacy_config
+      FROM upstreams ORDER BY name COLLATE NOCASE, id`).all().map((row) => ({
+      id: row.id, name: row.name, base_url: row.base_url, protocol: row.protocol,
+      enabled: Boolean(row.enabled), fingerprint: row.fingerprint ?? 'auto',
+      extra_headers: row.extra_headers ? JSON.parse(row.extra_headers) : null,
+      privacy_config: row.privacy_config ? JSON.parse(row.privacy_config) : null
+    }));
+    const routes = db.prepare(`SELECT id, public_model, upstream_id, upstream_model, weight, enabled
+      FROM model_routes ORDER BY public_model, upstream_id, upstream_model`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled) }));
+    return { format: 'relay-gateway-config', version: 1, exported_at: new Date().toISOString(), upstreams, routes };
+  },
+  importConfiguration({ upstreams, routes }) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const saveUpstream = db.prepare(`INSERT INTO upstreams(id, name, base_url, protocol, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config, api_key_enc, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?, NULL, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, base_url=excluded.base_url, protocol=excluded.protocol,
+          fingerprint=excluded.fingerprint, extra_headers=excluded.extra_headers, privacy_config=excluded.privacy_config,
+          api_key_enc=COALESCE(excluded.api_key_enc, upstreams.api_key_enc), enabled=excluded.enabled, updated_at=excluded.updated_at`);
+      for (const upstream of upstreams) {
+        const now = Date.now();
+        saveUpstream.run(upstream.id, upstream.name, upstream.baseUrl, upstream.protocol, upstream.fingerprint,
+          upstream.extraHeaders ? JSON.stringify(upstream.extraHeaders) : null,
+          upstream.privacyConfig ? JSON.stringify(upstream.privacyConfig) : null,
+          upstream.encryptedKey, Number(upstream.enabled), now, now);
+      }
+      const findRoute = db.prepare('SELECT id FROM model_routes WHERE public_model=? AND upstream_id=? AND upstream_model=?');
+      const insertRoute = db.prepare(`INSERT INTO model_routes(id, public_model, upstream_id, upstream_model, weight, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      const updateRoute = db.prepare('UPDATE model_routes SET weight=?, enabled=?, updated_at=? WHERE id=?');
+      for (const route of routes) {
+        const existing = findRoute.get(route.publicModel, route.upstreamId, route.upstreamModel);
+        if (existing) updateRoute.run(route.weight, Number(route.enabled), Date.now(), existing.id);
+        else { const now = Date.now(); insertRoute.run(route.id, route.publicModel, route.upstreamId, route.upstreamModel, route.weight, Number(route.enabled), now, now); }
+      }
+      db.exec('COMMIT');
+      return { upstreams: upstreams.length, routes: routes.length };
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  },
   createUpstream({ id, name, baseUrl, protocol, encryptedKey, enabled, autoRoute = false, fingerprint = 'auto', extraHeaders = null, requestPassthrough = null, privacyConfig = null }) {
     const now = Date.now();
     db.prepare('INSERT INTO upstreams(id, name, base_url, protocol, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config, api_key_enc, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')

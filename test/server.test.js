@@ -633,4 +633,38 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' })).status, 404);
   const revokedCall = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.equal(revokedCall.status, 401);
+
+  const exportResponse = await adminFetch(gatewayUrl, adminKey, '/settings/config');
+  assert.equal(exportResponse.status, 200);
+  const backup = await exportResponse.json();
+  assert.equal(backup.format, 'relay-gateway-config');
+  assert.equal(backup.version, 1);
+  assert.equal(backup.upstreams.length, 5);
+  assert.equal(backup.routes.length, 10);
+  assert.equal(backup.upstreams.every((item) => !Object.hasOwn(item, 'api_key') && !Object.hasOwn(item, 'api_key_enc')), true);
+  const credentialDb = new DatabaseSync(join(tempDir, 'gateway.db'));
+  const credentialBefore = credentialDb.prepare('SELECT api_key_enc FROM upstreams WHERE id=?').get(channelA.id).api_key_enc;
+  const merged = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(backup) });
+  if (merged.status !== 200) throw new Error(await merged.text());
+  assert.equal((await merged.json()).routes, 10);
+  const credentialAfter = credentialDb.prepare('SELECT api_key_enc FROM upstreams WHERE id=?').get(channelA.id).api_key_enc;
+  credentialDb.close();
+  assert.equal(credentialAfter, credentialBefore);
+
+  const withoutCredential = {
+    format: 'relay-gateway-config', version: 1,
+    upstreams: [{ id: 'portable-source', name: 'Portable Provider', protocol: 'responses', base_url: 'https://portable-provider.example/v1', enabled: true }],
+    routes: []
+  };
+  const missingCredential = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(withoutCredential) });
+  assert.equal(missingCredential.status, 400);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, '/upstreams')).status, 200);
+  const portable = { ...withoutCredential, upstreams: [{ ...withoutCredential.upstreams[0], api_key: 'portable-provider-secret' }], routes: [{ id: 'source-route-id', public_model: 'portable-alias', upstream_id: 'portable-source', upstream_model: 'portable-model', weight: 2, enabled: true }] };
+  const importedConfigResponse = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(portable) });
+  if (importedConfigResponse.status !== 200) throw new Error(await importedConfigResponse.text());
+  const importedResult = await importedConfigResponse.json();
+  assert.deepEqual(importedResult, { imported: true, upstreams: 1, routes: 1 });
+  const importedModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
+  assert.equal(importedModels.data.some((model) => model.id === 'portable-alias'), true);
+  assert.equal(importedModels.data.some((model) => model.id === 'portable-model'), false);
 });

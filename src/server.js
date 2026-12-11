@@ -735,6 +735,43 @@ async function handleAdminApi(req, res, url) {
       return json(res, 200, { username: 'admin', authenticated: true });
     }
     await requireAdmin(req);
+    if (path === '/settings/config' && req.method === 'GET') return json(res, 200, store.exportConfiguration());
+    if (path === '/settings/config/import' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 2 * 1024 * 1024));
+      if (body.format !== 'relay-gateway-config' || body.version !== 1 || !Array.isArray(body.upstreams) || !Array.isArray(body.routes)) throw apiError(400, 'Expected a Relay gateway config file (format relay-gateway-config, version 1)', 'invalid_config_file');
+      if (body.upstreams.length > 500 || body.routes.length > 5000) throw apiError(400, 'Config file exceeds limits: 500 upstreams and 5000 routes', 'config_size_limit');
+      const current = store.listUpstreams();
+      const sourceToTarget = new Map();
+      const importedUpstreams = [];
+      const seenSourceIds = new Set();
+      for (const item of body.upstreams) {
+        requireObject(item);
+        if (typeof item.id !== 'string' || !item.id || item.id.length > 120 || seenSourceIds.has(item.id)) throw apiError(400, 'Each upstream must have a unique non-empty id', 'invalid_config_file');
+        seenSourceIds.add(item.id);
+        const protocol = item.protocol ?? 'responses';
+        const name = validateName(item.name, 'upstream name');
+        const baseUrl = normalizeBaseUrl(item.base_url, protocol);
+        const match = current.find((row) => row.id === item.id && row.name === name && row.base_url === baseUrl && row.protocol === protocol)
+          ?? current.find((row) => row.name === name && row.base_url === baseUrl && row.protocol === protocol);
+        const existing = match ? store.getUpstream(match.id) : null;
+        const source = { ...item, name, base_url: baseUrl, protocol,
+          enabled: parseEnabled(item.enabled, true), fingerprint: item.fingerprint ?? 'auto',
+          extra_headers: item.extra_headers ?? null,
+          privacy_enabled: item.privacy_config?.enabled ?? true };
+        const parsed = parseUpstreamInput(source, existing);
+        const id = existing?.id ?? randomUUID();
+        sourceToTarget.set(item.id, id);
+        importedUpstreams.push({ id, ...parsed, encryptedKey: parsed.encryptedKey ?? existing?.api_key_enc ?? null });
+      }
+      const importedRoutes = body.routes.map((item) => {
+        requireObject(item);
+        if (typeof item.upstream_id !== 'string' || !sourceToTarget.has(item.upstream_id)) throw apiError(400, 'Each route must refer to an upstream in the imported file', 'invalid_config_file');
+        const parsed = parseRouteInput({ ...item, upstream_id: sourceToTarget.get(item.upstream_id) });
+        return { id: randomUUID(), ...parsed };
+      });
+      const result = store.importConfiguration({ upstreams: importedUpstreams, routes: importedRoutes });
+      return json(res, 200, { imported: true, ...result });
+    }
     if (path === '/settings/admin-password' && req.method === 'PUT') {
       const body = requireObject(await readBody(req, 4096));
       const snapshot = adminPassword;

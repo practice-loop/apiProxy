@@ -259,8 +259,9 @@ function renderRequests() {
     ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型</th><th>渠道</th><th>状态</th><th>耗时</th><th>输入 tokens</th><th>输出 tokens</th><th>时间</th></tr></thead><tbody>${rows.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td>${esc(item.public_model ?? '—')}</td><td>${esc(item.upstream_name ?? '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td>${fmtNumber(item.duration_ms)} ms</td><td>${fmtNumber(item.input_tokens)}</td><td>${fmtNumber(item.output_tokens)}</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('overview', result)}` : emptyState('↗', '没有匹配的请求', '更改搜索词或等待新的请求记录。')}</div>`;
 }
 function renderSettings() {
-  return `${heading('管理设置', '更改控制台访问密码。修改后当前会话继续有效，新密码立即写入本地数据库。')}
-    <section class="settings-grid"><article class="panel settings-card"><div class="panel-title">管理员访问密码</div><p class="panel-subtitle">密码长度至少 6 个非空白字符，使用独立随机盐和 scrypt 哈希保存。</p><form id="password-form" class="form-grid"><label class="field"><span class="field-label">当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label><label class="field"><span class="field-label">新密码</span><input name="new_password" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span class="field-label">确认新密码</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required></label><div class="form-error" id="password-error"></div><button class="button button-primary" type="submit">保存新密码</button></form></article></section>`;
+  return `${heading('管理设置', '更改控制台访问密码，或导入导出渠道与模型路由配置。')}
+    <section class="settings-grid"><article class="panel settings-card"><div class="panel-title">管理员访问密码</div><p class="panel-subtitle">密码长度至少 6 个非空白字符，使用独立随机盐和 scrypt 哈希保存。</p><form id="password-form" class="form-grid"><label class="field"><span class="field-label">当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label><label class="field"><span class="field-label">新密码</span><input name="new_password" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span class="field-label">确认新密码</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required></label><div class="form-error" id="password-error"></div><button class="button button-primary" type="submit">保存新密码</button></form></article>
+      <article class="panel settings-card"><div class="panel-title">渠道与路由配置</div><p class="panel-subtitle">导出上游渠道与模型路由别名的 JSON 文件；API Key 不会写入导出文件。导入会合并配置，匹配现有渠道时保留本地凭据，新渠道请在 JSON 的对应渠道中填写 api_key。</p><div class="form-actions"><button class="button button-secondary" data-action="export-config">导出配置 JSON</button><button class="button button-primary" data-action="import-config">导入配置 JSON</button><input id="config-import-file" type="file" accept="application/json,.json" hidden></div><p class="field-hint">导入会新增或更新文件中的渠道与路由，不会删除当前配置或客户端访问密钥。</p></article></section>`;
 }
 function renderPage({ animate = true } = {}) {
   content.classList.toggle('is-updating', !animate);
@@ -491,6 +492,21 @@ document.querySelector('#content').addEventListener('click', async (event) => {
   if (!button) return;
   const { action, id } = button.dataset;
   if (action === 'retry-load') { try { await refreshData(); } catch (error) { toast(error.message, 'error'); } return; }
+  if (action === 'export-config') {
+    try {
+      const config = await api('/settings/config');
+      const blob = new Blob([`${JSON.stringify(config, null, 2)}\n`], { type: 'application/json;charset=utf-8' });
+      const href = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = `relay-config-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(href);
+      toast(`已导出 ${config.upstreams.length} 个渠道和 ${config.routes.length} 条路由`);
+    } catch (error) { toast(error.message, 'error'); }
+    return;
+  }
+  if (action === 'import-config') { document.querySelector('#config-import-file')?.click(); return; }
   const upstream = state.upstreams.find((item) => item.id === id);
   const route = state.routes.find((item) => item.id === id);
   const key = state.keys.find((item) => item.id === id);
@@ -539,8 +555,19 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     }
   } catch (error) { toast(error.message, 'error'); }
 });
-document.querySelector('#content').addEventListener('change', (event) => {
+document.querySelector('#content').addEventListener('change', async (event) => {
   if (event.target.matches('[data-select-page="routes"]')) document.querySelectorAll('[data-route-select]').forEach((input) => { input.checked = event.target.checked; });
+  if (event.target.id === 'config-import-file' && event.target.files?.[0]) {
+    const file = event.target.files[0];
+    try {
+      const config = JSON.parse(await file.text());
+      if (!window.confirm(`导入 ${config.upstreams?.length ?? 0} 个渠道和 ${config.routes?.length ?? 0} 条路由？匹配的现有渠道会保留本地 API Key，新渠道须在 JSON 中填写 api_key。此操作合并配置，不删除现有数据。`)) return;
+      const result = await api('/settings/config/import', { method: 'POST', body: JSON.stringify(config) });
+      await refreshData();
+      toast(`配置导入完成：${result.upstreams} 个渠道，${result.routes} 条路由`);
+    } catch (error) { toast(`导入失败：${error.message}`, 'error'); }
+    finally { event.target.value = ''; }
+  }
 });
 document.querySelector('#content').addEventListener('submit', async (event) => {
   if (event.target.id !== 'password-form') return;

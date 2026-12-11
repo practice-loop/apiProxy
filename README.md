@@ -66,7 +66,7 @@ taskkill /PID <pid> /F
 - **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
 - **访问密钥**：填写名称即可批量生成 `gw_...` key，自动访问全部已启用模型路由；新路由即时生效。支持重复复制，旧密钥首次复制时自动换发并使旧 token 失效；删除后立即失效并从列表移除。
 - **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥；默认滚动保留 30 天，支持按三字符以上内容快速检索。
-- **管理设置**：修改至少 6 位的管理员密码，随机盐和 scrypt 哈希存入 SQLite，重启后保留。
+- **管理设置**：修改至少 6 位的管理员密码；导出/合并导入渠道与模型路由 JSON。导出文件不含 API Key；导入时匹配现有渠道会沿用本机密钥，新渠道可在 JSON 中填 `api_key`。不导入客户端访问密钥。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
 
 ## 客户端指纹伪装（绕过上游客户端白名单）
@@ -147,7 +147,7 @@ claude-model   Provider C  claude-sonnet      1
 | 路由 | 行为 |
 |---|---|
 | `GET /healthz` | 存活检查 |
-| `GET /v1/models` | 当前 key 可访问的公开模型 |
+| `GET /v1/models` | 只列出当前 key 可访问的启用模型路由别名 |
 | `GET /v1/models/{id}` | 单模型查询 |
 | `POST /v1/chat/completions` | 按别名选择 provider 并进行协议适配 |
 | `GET /admin` | 管理控制台 |
@@ -159,6 +159,8 @@ claude-model   Provider C  claude-sonnet      1
 | `/admin/api/routes` | 模型路由 CRUD |
 | `/admin/api/keys` | 客户端 key 查询、创建、直接删除；`POST` 只需 `name`，传入的旧 `models` 字段不再限制访问 |
 | `/admin/api/keys/bulk` | 批量生成（`keys: [{ name }]` 默认全模型） |
+| `/admin/api/settings/config` | 导出渠道与模型路由 JSON；API Key 不包含在导出文件中 |
+| `/admin/api/settings/config/import` | 合并导入渠道与模型路由；匹配本地渠道保留已有凭据，新渠道记录可提供 `api_key` |
 
 ## 鉴权与本地数据
 
