@@ -34,6 +34,8 @@ async function adminFetch(base, adminKey, path, options = {}) {
 
 test('control plane manages encrypted upstreams, weighted routes and all-model client keys', async (t) => {
   const seen = [];
+  let concurrentActive = 0;
+  let concurrentPeak = 0;
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -52,6 +54,25 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       return;
     }
     seen.push({ url: req.url, headers: req.headers, authorization: req.headers.authorization, apiKey: req.headers['x-api-key'], anthropicVersion: req.headers['anthropic-version'], userAgent: req.headers['user-agent'], body: body ? JSON.parse(body) : {} });
+    if (seen.at(-1).body.model === 'concurrency-upstream-model') {
+      concurrentActive += 1;
+      concurrentPeak = Math.max(concurrentPeak, concurrentActive);
+      const content = seen.at(-1).body.input?.[0]?.content;
+      const echo = typeof content === 'string' ? content : content?.[0]?.text ?? 'missing-input';
+      setTimeout(() => {
+        if (!res.destroyed) res.end(JSON.stringify({ id: `resp_${echo}`, status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: echo }] }], usage: { input_tokens: 1, output_tokens: 1 } }));
+        concurrentActive -= 1;
+      }, 40);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return;
+    }
+    if (seen.at(-1).body.model === 'timeout-raw-stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"tick"}}]}\n\n');
+      const timer = setTimeout(() => { if (!res.destroyed) res.end('data: [DONE]\n\n'); }, 5000);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
     if (req.url === '/v1/responses' && ['error-native', 'retry-native'].includes(seen.at(-1).body.model)) {
       if (seen.at(-1).body.model === 'retry-native') {
         res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '13' });
@@ -103,8 +124,8 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       }
       return;
     }
-    if (req.url === '/v1/responses' && ['timeout-json', 'timeout-stream'].includes(seen.at(-1).body.model)) {
-      if (seen.at(-1).body.model === 'timeout-stream') {
+    if (req.url === '/v1/responses' && ['timeout-json', 'timeout-stream', 'timeout-native-stream'].includes(seen.at(-1).body.model)) {
+      if (['timeout-stream', 'timeout-native-stream'].includes(seen.at(-1).body.model)) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_timeout","status":"in_progress"}}\n\n');
         res.write('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"tick"}\n\n');
@@ -281,6 +302,18 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const copyKeyAgain = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' });
   assert.equal(copyKeyAgain.status, 200);
   assert.equal((await copyKeyAgain.json()).token, clientKey.token);
+  await addRoute(channelA.id, 'concurrency-upstream-model', 1, 'concurrency-alias');
+  const parallelResults = await Promise.all(Array.from({ length: 20 }, async (_, index) => {
+    const marker = `parallel-${index}`;
+    const response = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+      method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'concurrency-alias', messages: [{ role: 'user', content: marker }] })
+    });
+    const completion = await response.json();
+    return { status: response.status, marker, content: completion.choices?.[0]?.message?.content };
+  }));
+  assert.equal(parallelResults.every((result) => result.status === 200 && result.content === result.marker), true, JSON.stringify(parallelResults.slice(0, 3)));
+  assert.ok(concurrentPeak > 1, `same client key requests serialized: peak=${concurrentPeak}`);
   const keyDisk = new DatabaseSync(join(tempDir, 'gateway.db'));
   const storedHash = keyDisk.prepare('SELECT secret_hash FROM api_keys WHERE id=?').get(clientKey.id).secret_hash;
   assert.notEqual(storedHash, clientKey.token);
@@ -338,7 +371,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(listedKeys.data.some((key) => bulkKeys.data.some((deleted) => deleted.id === key.id)), false);
   const scopedModels = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   const testAliases = ['responses-native-alias', 'responses-native-error', 'responses-native-retry'];
-  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual((await scopedModels.json()).data.map((model) => model.id), ['anthropic-model', 'concurrency-alias', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   // An aliased upstream model no longer leaks its raw discovered name.
   const rawNameHidden = await fetch(`${gatewayUrl}/v1/models/claude-native`, { headers: { authorization: `Bearer ${clientKey.token}` } });
   assert.equal(rawNameHidden.status, 404);
@@ -354,10 +387,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const unrestrictedKey = await unrestrictedResponse.json();
   assert.equal(unrestrictedKey.allowed_models, null);
   const unrestrictedModelsBefore = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsBefore.data.map((model) => model.id), ['anthropic-model', 'concurrency-alias', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const laterRoute = await addRoute(channelA.id, 'model-a-mini', 1, 'later-model');
   const unrestrictedModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${unrestrictedKey.token}` } })).json();
-  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(unrestrictedModelsAfter.data.map((model) => model.id), ['anthropic-model', 'concurrency-alias', 'later-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const allModelsAfter = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${clientKey.token}` } })).json();
   assert.equal(allModelsAfter.data.some((model) => model.id === 'later-model'), true);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(laterRoute.id)}`, { method: 'DELETE' })).status, 200);
@@ -527,7 +560,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(anthropicSse, /data: \[DONE\]/);
 
   const allModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
-  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
+  assert.deepEqual(allModels.data.map((model) => model.id), ['anthropic-model', 'concurrency-alias', 'openai-model', 'openai-native', 'openai-second', 'raw-model', ...testAliases, 'shared-model']);
   const discoveredModel = await fetch(`${gatewayUrl}/v1/models/claude-haiku`, { headers: { authorization: 'Bearer legacy-client-secret' } });
   assert.equal(discoveredModel.status, 404);
   const autoRouted = await fetch(`${gatewayUrl}/v1/chat/completions`, {
@@ -597,9 +630,44 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   });
   assert.equal(timeoutStream.status, 200);
   const timeoutReader = timeoutStream.body.getReader();
-  assert.equal((await timeoutReader.read()).done, false);
-  await assert.rejects(timeoutReader.read());
+  const timeoutDecoder = new TextDecoder();
+  let timeoutText = '';
+  for (;;) {
+    const { done, value } = await timeoutReader.read();
+    if (done) break;
+    timeoutText += timeoutDecoder.decode(value, { stream: true });
+  }
+  timeoutText += timeoutDecoder.decode();
+  assert.match(timeoutText, /"type":"upstream_timeout"/);
+  assert.match(timeoutText, /\[DONE\]/);
   assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(timeoutStreamRoute.id)}`, { method: 'DELETE' })).status, 200);
+
+  const timeoutNativeRoute = await addRoute(channelA.id, 'timeout-native-stream', 1, 'timeout-native-alias');
+  const timeoutNative = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${clientKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'timeout-native-alias', input: 'wait', stream: true })
+  });
+  assert.equal(timeoutNative.status, 200);
+  const nativeText = await timeoutNative.text();
+  assert.match(nativeText, /event: response.failed/);
+  assert.match(nativeText, /upstream_timeout/);
+  assert.equal(nativeText.endsWith('\n\n'), true);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(timeoutNativeRoute.id)}`, { method: 'DELETE' })).status, 200);
+
+  const timeoutRawRoute = await addRoute(rawChannel.id, 'timeout-raw-stream', 1, 'timeout-raw-alias');
+  const timeoutRaw = await fetch(`${gatewayUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'timeout-raw-alias', messages: [{ role: 'user', content: 'wait' }], stream: true })
+  });
+  assert.equal(timeoutRaw.status, 200);
+  const rawReader = timeoutRaw.body.getReader();
+  let rawDone = false;
+  while (!rawDone) ({ done: rawDone } = await rawReader.read());
+  assert.equal(rawDone, true);
+  assert.equal((await adminFetch(gatewayUrl, adminKey, `/routes/${encodeURIComponent(timeoutRawRoute.id)}`, { method: 'DELETE' })).status, 200);
+
+  const timeoutRecords = await (await adminFetch(gatewayUrl, adminKey, '/requests?q=timeout-stream')).json();
+  assert.equal(timeoutRecords.data.some((row) => row.status === 504), true);
 
   const streamed = await fetch(`${gatewayUrl}/v1/chat/completions`, {
     method: 'POST', headers: { authorization: 'Bearer legacy-client-secret', 'content-type': 'application/json' },
@@ -620,7 +688,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(overviewBody.upstreams_preview.find((item) => item.id === rawChannel.id).effective_routes, 1);
   const stats = overviewBody;
   assert.equal(stats.upstreams_total, 5);
-  assert.equal(stats.routes_enabled, 10);
+  assert.equal(stats.routes_enabled, 11);
   assert.equal(stats.keys_enabled, 1);
   assert.equal(stats.requests_24h >= 8, true);
   assert.equal(stats.recent.some((row) => row.public_model === 'shared-model'), true);
@@ -640,13 +708,13 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(backup.format, 'relay-gateway-config');
   assert.equal(backup.version, 1);
   assert.equal(backup.upstreams.length, 5);
-  assert.equal(backup.routes.length, 10);
+  assert.equal(backup.routes.length, 11);
   assert.equal(backup.upstreams.every((item) => !Object.hasOwn(item, 'api_key') && !Object.hasOwn(item, 'api_key_enc')), true);
   const credentialDb = new DatabaseSync(join(tempDir, 'gateway.db'));
   const credentialBefore = credentialDb.prepare('SELECT api_key_enc FROM upstreams WHERE id=?').get(channelA.id).api_key_enc;
   const merged = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(backup) });
   if (merged.status !== 200) throw new Error(await merged.text());
-  assert.equal((await merged.json()).routes, 10);
+  assert.equal((await merged.json()).routes, 11);
   const credentialAfter = credentialDb.prepare('SELECT api_key_enc FROM upstreams WHERE id=?').get(channelA.id).api_key_enc;
   credentialDb.close();
   assert.equal(credentialAfter, credentialBefore);

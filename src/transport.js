@@ -21,6 +21,13 @@ function headerLookup(headers, name) {
   return value === undefined ? null : String(value);
 }
 
+function throwIfHttp2Reset(stream) {
+  const resetCode = stream.rstCode;
+  if (Number.isInteger(resetCode) && resetCode !== http2.constants.NGHTTP2_NO_ERROR) {
+    throw Object.assign(new Error(`Upstream HTTP/2 stream failed (RST_STREAM code ${resetCode})`), { code: 'ERR_HTTP2_STREAM_ERROR', h2ResetCode: resetCode });
+  }
+}
+
 function responseObject(status, headers, stream, cleanup) {
   const self = {
     ok: status >= 200 && status < 300,
@@ -39,13 +46,19 @@ function responseObject(status, headers, stream, cleanup) {
           }
           chunks.push(bytes);
         }
+        throwIfHttp2Reset(stream);
         return Buffer.concat(chunks, size).toString('utf8');
       } finally { cleanup(); }
     },
     async json(maxBytes = 16 * 1024 * 1024) { return JSON.parse(await self.text(maxBytes)); }
   };
   self.body = {
-    [Symbol.asyncIterator]() { return stream[Symbol.asyncIterator](); }
+    async *[Symbol.asyncIterator]() {
+      try {
+        for await (const chunk of stream) yield chunk;
+        throwIfHttp2Reset(stream);
+      } finally { cleanup(); }
+    }
   };
   return self;
 }
@@ -243,7 +256,11 @@ async function http2Request(url, options) {
     session.pending.add(fail);
     req.once('close', () => {
       detachAbort();
-      fail(new Error('Upstream HTTP/2 stream closed before response headers'));
+      const resetCode = req.rstCode;
+      const error = resetCode && resetCode !== http2.constants.NGHTTP2_NO_ERROR
+        ? Object.assign(new Error(`Upstream HTTP/2 stream failed (RST_STREAM code ${resetCode})`), { code: 'ERR_HTTP2_STREAM_ERROR', h2ResetCode: resetCode })
+        : new Error('Upstream HTTP/2 stream closed before response headers');
+      fail(error);
       release();
     });
     req.once('response', (resHeaders) => {
@@ -257,7 +274,8 @@ async function http2Request(url, options) {
         dropsession(pool, session);
         client.close();
       }
-      fail(error);
+      const streamError = Object.assign(new Error(`Upstream HTTP/2 stream failed: ${error.message}`), { code: error.code ?? 'ERR_HTTP2_STREAM_ERROR', cause: error });
+      fail(streamError);
     });
     detachAbort = abortOnce(signal, () => {
       fail(signal.reason);
@@ -274,7 +292,7 @@ async function http2Request(url, options) {
 const h2BrokenOrigins = new Set();
 
 function isH2ProtocolFailure(error) {
-  return error?.code === 'ERR_HTTP2_ERROR' || /Protocol error|GOAWAY|NGHTTP2/i.test(String(error?.message ?? ''));
+  return error?.code === 'ERR_HTTP2_ERROR' || error?.code === 'ERR_HTTP2_GOAWAY_SESSION' || /Protocol error|GOAWAY/.test(String(error?.message ?? ''));
 }
 
 export function h2DisabledFor(origin) { return h2BrokenOrigins.has(origin); }

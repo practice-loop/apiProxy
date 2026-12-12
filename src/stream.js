@@ -254,10 +254,10 @@ export class AnthropicWriter {
     this.stopped = true;
     this.res.end();
   }
-  async fail(message) {
+  async fail(message, code = 'api_error') {
     if (this.stopped) return;
     await this.start();
-    await writeSse(this.res, 'error', { type: 'error', error: { type: 'api_error', message } });
+    await writeSse(this.res, 'error', { type: 'error', error: { type: code, message } });
     this.stopped = true;
     this.res.end();
   }
@@ -428,10 +428,10 @@ export class ResponsesWriter {
     this.done = true;
     this.res.end();
   }
-  async fail(message) {
+  async fail(message, code = 'upstream_error') {
     if (this.done) return;
     await this.start();
-    await this.emit({ type: 'response.failed' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'failed', model: this.model, output: [], error: { code: 'upstream_error', message } } });
+    await this.emit({ type: 'response.failed' }, { response: { id: this.id, object: 'response', created_at: this.createdAt, status: 'failed', model: this.model, output: [], error: { code, message } } });
     this.done = true;
     this.res.end();
   }

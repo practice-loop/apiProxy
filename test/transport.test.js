@@ -41,6 +41,35 @@ test('HTTP/2 cancellation remains active after response headers and closes the b
   assert.equal(closed, true);
 });
 
+test('HTTP/2 stream reset before headers reports the reset and preserves a sibling request', async (t) => {
+  const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
+  const sessions = new Set();
+  server.on('session', (session) => sessions.add(session));
+  server.on('stream', (stream, headers) => {
+    stream.on('error', () => {});
+    if (headers[':path'] === '/reset') {
+      stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+      return;
+    }
+    stream.respond({ ':status': 200, 'content-type': 'text/plain' });
+    stream.end('sibling-ok');
+  });
+  server.listen(0, 'localhost');
+  await once(server, 'listening');
+  t.after(async () => { for (const session of sessions) session.destroy(); await new Promise((resolve) => server.close(resolve)); });
+  const base = `https://localhost:${server.address().port}`;
+  const options = { method: 'GET', headers: {}, tls: { rejectUnauthorized: false } };
+  const healthy = await requestUpstream(`${base}/warm`, options);
+  assert.equal(await healthy.text(), 'sibling-ok');
+  const results = await Promise.allSettled([
+    requestUpstream(`${base}/reset`, options),
+    requestUpstream(`${base}/sibling`, options).then((response) => response.text())
+  ]);
+  assert.equal(results[0].status, 'rejected');
+  assert.match(results[0].reason.message, /HTTP\/2 stream failed/);
+  assert.equal(results[1].status, 'fulfilled');
+  assert.equal(results[1].value, 'sibling-ok');
+});
 test('HTTP/2 cancellation interrupts a stalled TLS handshake', async (t) => {
   const sockets = new Set();
   const server = net.createServer((socket) => { sockets.add(socket); socket.on('data', () => {}); socket.once('close', () => sockets.delete(socket)); });

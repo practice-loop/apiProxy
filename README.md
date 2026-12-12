@@ -137,7 +137,7 @@ claude-model   Provider C  claude-sonnet      1
 ### 流式传输与协议边界
 
 - SSE 按字节增量扫描，单个未完成帧上限为 1 MiB；超限帧按上游流错误处理，不会先缓存整个响应。OpenAI Chat 要求 `[DONE]`，Anthropic 要求 `message_stop`，Responses 接受 `response.completed` 或规范的 `response.incomplete`；EOF 缺少终止事件会按上游失败处理。
-- 入站断连会取消上游请求。上游 deadline 超时按 504 记账，客户端断连按 499；HTTP/2 建连期间取消会关闭未就绪连接并释放连接池名额。
+- 入站断连会取消上游请求。上游 deadline 超时按 504 记账，SSE 会发送协议错误事件并正常结束流，Raw 透传只关闭响应流；客户端断连按 499 记账，HTTP/2 单流 reset 不会停用同一连接上的其他请求。
 - 非 Raw SSE 保留公开模型别名；Raw 的状态、响应头（含 `Retry-After`）和响应字节流继续直通。普通上游 429 也向客户端传递 `Retry-After`。
 - Anthropic cache-read 与 cache-creation token 纳入 Chat `prompt_tokens` 和 `total_tokens`；缓存细项保留在 `prompt_tokens_details`。Responses 的正式 incomplete 结果按上游状态映射，不误报为完整成功。
 - Chat 转 Anthropic 时，推理预算高于客户端显式 `max_tokens` 会返回参数错误；未显式给出上限时，按 effort 设置合理的上游上限。
@@ -216,7 +216,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 请求日志先规范化模型值，单条坏记录不会回滚同批正常请求日志；Responses 工具调用在终态补齐最终 arguments，并按输出索引重排结果。
 - 修复 Responses incomplete 终态、拒绝流 EOF 冒充成功、保留 reasoning-only 对话与 Anthropic 缓存 token usage；跨协议缺少等价语义时显式返回参数错误。
 - 对外模型集合收敛为模型路由别名：`/v1/models`、单模型查询和三种推理入口都只接受已启用路由的 `public_model`；上游发现的原名既不列出也不路由，按原名调用返回 403 `model_route_required`。
-- 验证：`npm test`（93 项回归全部通过；覆盖分帧边界/帧上限、HTTP/2 取消、原生流别名、流式与非流式 deadline、工具参数补齐、日志批量隔离和缓存 token）。
+- 验证：`npm test`（94 项回归全部通过；覆盖分帧边界/帧上限、HTTP/2 取消与单流 reset 隔离、原生流别名、流式与非流式 deadline、工具参数补齐、同一客户端密钥并发 20 请求与响应内容隔离、日志批量隔离和缓存 token）。
 
 ## 项目结构
 
