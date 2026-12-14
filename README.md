@@ -75,13 +75,26 @@ taskkill /PID <pid> /F
 
 - 渠道表单“客户端指纹伪装”下拉：`auto` / `passthrough` / `codex` / `claude-code` / `opencode` / `zcode` / `deepseek` / `hermes` / `minis` / `workbuddy` / `cursor` / `pi` / `qoder` / `kilo` / `cline` / `roo` / `trae` / `copilot` / `grok` / `chrome` / `node`。
 - `auto`（默认）：透传入站请求的 UA、`originator`、`version`、`session_id`、`x-stainless-*`、`anthropic-beta`、`anthropic-version`、`x-app`、`x-client-name` 等白名单头；客户端没带 UA 时回落到 Codex 指纹。
-- 固定档位：写入该客户端的 UA 版本号与配套头，例如 `claude-code` 会发 `user-agent: claude-cli/1.0.71 (external, cli)`、`x-app: cli`、`anthropic-version: 2023-06-01`、`anthropic-beta: claude-code-20250219,oauth-2025-04-20,...`。
+- 固定档位：写入该客户端的 UA 版本号与配套头，例如 `claude-code` 会发 `user-agent: claude-cli/<当前版本> (external, cli)`、`x-app: cli`、`anthropic-version: 2023-06-01`、`anthropic-beta: claude-code-20250219,oauth-2025-04-20,...`。
 - TLS/HTTP2：按档位设置 TLS 版本、密码套件顺序、曲线、签名算法、ALPN 与 HTTP/2 SETTINGS（`headerTableSize`、`initialWindowSize`、`maxHeaderListSize` 等）；上游请求走 `node:http2`（ALPN 协商失败自动回落 HTTP/1.1），保持头部插入顺序。
 - “附加请求头（JSON）”最后覆盖写入，用于补充上游额外要求的头。
 
 实现位于 `src/fingerprint.js`（档位表与头部合并）、`src/transport.js`（HTTP/2/1.1 客户端与 TLS 参数）。`authorization` / `x-api-key` 始终替换为渠道凭据，不会透传客户端凭据；`accept` 不会被客户端的 `*/*` 覆盖，避免破坏 SSE。
 
 验证方式（本地假上游记录头部）：`claude-code` 档位发出 `x-app: cli` 与 `anthropic-beta`；`auto` 档位原样转出客户端 UA。
+
+## 客户端版本手动同步
+
+“管理设置 → 客户端版本同步”提供“立即检查并同步”按钮、版本来源与最近查询结果。只有管理员点击按钮时，网关才访问发行源；服务启动不会自动检查。
+
+- 清单为 11 个客户端配置了 npm、GitHub Releases、Visual Studio Marketplace 或 Chrome Stable 发行源。其余 7 个客户端保留原配置，界面标注“来源待核实”。
+- 忽略预发布版本，阻止降级，单个来源查询失败时保留该客户端旧版本。同一进程内重复点击会合并为一次检查。
+- 发现版本变化后，先在隔离 Node 子进程运行指纹回归；通过后原子保存并热加载，后续请求立即生效，无需重启网关。
+- 当前版本与最近结果保存在 `${DATABASE_PATH}` 同目录的 `fingerprint-sync.json`；发行源清单为 `src/fingerprint-versions.json`。
+- `FINGERPRINT_CODEX_VERSION` 等环境变量可固定单个版本；控制台会显示有效版本。
+- 同步仅更新 HTTP 头中的版本标识，不安装客户端软件，也不改动 TLS/HTTP/2 实现。
+
+管理 API 均需管理员 Bearer 身份：`GET /admin/api/fingerprints` 查询状态，`POST /admin/api/fingerprints/sync` 返回 202 并启动手动检查。界面轮询并显示逐个来源的结果。
 
 ## 渠道协议与映射
 
@@ -216,7 +229,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 请求日志先规范化模型值，单条坏记录不会回滚同批正常请求日志；Responses 工具调用在终态补齐最终 arguments，并按输出索引重排结果。
 - 修复 Responses incomplete 终态、拒绝流 EOF 冒充成功、保留 reasoning-only 对话与 Anthropic 缓存 token usage；跨协议缺少等价语义时显式返回参数错误。
 - 对外模型集合收敛为模型路由别名：`/v1/models`、单模型查询和三种推理入口都只接受已启用路由的 `public_model`；上游发现的原名既不列出也不路由，按原名调用返回 403 `model_route_required`。
-- 验证：`npm test`（94 项回归全部通过；覆盖分帧边界/帧上限、HTTP/2 取消与单流 reset 隔离、原生流别名、流式与非流式 deadline、工具参数补齐、同一客户端密钥并发 20 请求与响应内容隔离、日志批量隔离和缓存 token）。
+- 验证：`npm test`（覆盖客户端版本手动同步、校验与重启恢复、分帧边界/帧上限、HTTP/2 取消与单流 reset 隔离、原生流别名、流式与非流式 deadline、工具参数补齐、同一客户端密钥并发 20 请求与响应内容隔离、日志批量隔离和缓存 token）。
 
 ## 项目结构
 

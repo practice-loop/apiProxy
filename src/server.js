@@ -8,6 +8,7 @@ import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompleti
 import { store } from './store.js';
 import { createSecretBox, SecretBoxError } from './secrets.js';
 import { buildUpstreamHeaders, PROFILE_NAMES, upstreamTransport } from './fingerprint.js';
+import { createFingerprintSync } from './fingerprint-sync.js';
 import { redactRequest } from './redact.js';
 import { adaptRequest } from './adapt.js';
 import { requestUpstream } from './transport.js';
@@ -29,6 +30,7 @@ const config = {
   requestTimeout: Number(process.env.REQUEST_TIMEOUT_MS ?? 30000),
   maxResponse: Number(process.env.MAX_UPSTREAM_RESPONSE_BYTES ?? 16 * 1024 * 1024)
 };
+const fingerprintSync = createFingerprintSync({ file: resolve(dirname(config.databasePath), 'fingerprint-sync.json') });
 let adminPassword = store.getSetting('admin_password');
 if (!adminPassword) {
   const salt = randomBytes(16).toString('hex');
@@ -495,7 +497,7 @@ async function pipeRawResponse(upstream, res, requestId, log, abort) {
   } catch (error) {
     const timedOut = abort.signal.reason?.name === 'TimeoutError';
     log(timedOut ? 504 : res.destroyed ? 499 : 502);
-    if (!res.destroyed && !res.writableEnded) res.end();
+    if (!res.destroyed && !res.writableEnded) { try { res.end(); } catch { /* socket already gone */ } }
   } finally { abort.cleanup(); }
 }
 async function handleInbound(req, res, requestId, identity, format) {
@@ -745,6 +747,11 @@ async function handleAdminApi(req, res, url) {
       return json(res, 200, { username: 'admin', authenticated: true });
     }
     await requireAdmin(req);
+    if (path === '/fingerprints' && req.method === 'GET') return json(res, 200, fingerprintSync.status());
+    if (path === '/fingerprints/sync' && req.method === 'POST') {
+      void fingerprintSync.start();
+      return json(res, 202, fingerprintSync.status());
+    }
     if (path === '/settings/config' && req.method === 'GET') return json(res, 200, store.exportConfiguration());
     if (path === '/settings/config/import' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 2 * 1024 * 1024));
@@ -973,7 +980,7 @@ if (onRailway && !config.masterKey && storage?.persistent) {
 }
 const server = http.createServer({ requestTimeout: config.requestTimeout, headersTimeout: Math.min(config.requestTimeout, 15000), connectionsCheckingInterval: Math.min(1000, config.requestTimeout) }, (req, res) => handle(req, res).catch((error) => {
   if (res.destroyed) return;
-  if (res.headersSent) { if (!res.writableEnded) res.end(); return; }
+  if (res.headersSent) { if (!res.writableEnded) { try { res.end(); } catch { /* socket already gone */ } } return; }
   const status = error instanceof UnsupportedFeatureError ? 400 : error.status ?? 500;
   const message = status === 500 ? 'Internal server error' : error.message;
   json(res, status, String(req.url ?? '').startsWith('/v1/messages') ? anthropicFailBody(message, status >= 500 ? 'api_error' : 'invalid_request_error') : errorBody(message, status >= 500 ? 'internal_error' : 'invalid_request_error', error.code));

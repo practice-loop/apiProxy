@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildUpstreamHeaders, PROFILES, PROFILE_NAMES } from '../src/fingerprint.js';
+import { buildUpstreamHeaders, PROFILES, PROFILE_NAMES, CLIENT_VERSION_TABLE } from '../src/fingerprint.js';
 
 test('codex profile sends Rust CLI identity headers', () => {
   const { headers, profileName } = buildUpstreamHeaders({ fingerprint: 'codex', protocol: 'responses', apiKey: 'sk-up' });
   assert.equal(profileName, 'codex');
   assert.match(headers['user-agent'], /^codex_cli_rs\//);
   assert.equal(headers.originator, 'codex_cli_rs');
-  assert.equal(headers.version, '0.50.0');
+  assert.equal(headers.version, CLIENT_VERSION_TABLE.codex);
   assert.equal(headers.authorization, 'Bearer sk-up');
   assert.equal(headers['x-api-key'], undefined);
 });
@@ -78,4 +78,39 @@ test('every advertised profile builds a usable header set', () => {
 test('unknown fingerprint falls back to auto', () => {
   const { profileName } = buildUpstreamHeaders({ fingerprint: 'no-such-client', protocol: 'responses', apiKey: 'k' });
   assert.equal(profileName, 'auto');
+});
+
+test('every client profile exposes a current-format version and the Chrome profile matches its sec-ch-ua major', async () => {
+  const { PROFILES, CLIENT_VERSION_TABLE, clientVersion } = await import('../src/fingerprint.js');
+  const semver = /^\d+\.\d+\.\d+/;
+  for (const [name, expected] of Object.entries(CLIENT_VERSION_TABLE)) {
+    const profile = PROFILES[name];
+    assert.ok(profile, `profile ${name} exists`);
+    if (name === 'chrome') continue;
+    assert.match(clientVersion(name), semver, `${name} has semver`);
+    assert.equal(clientVersion(name), expected);
+    const ua = profile.headers['user-agent'];
+    assert.ok(ua.includes(expected), `${name} UA carries ${expected}: ${ua}`);
+  }
+  const chrome = PROFILES.chrome.headers;
+  const major = CLIENT_VERSION_TABLE.chrome.split('.')[0];
+  assert.ok(chrome['user-agent'].includes(`Chrome/${CLIENT_VERSION_TABLE.chrome}`));
+  assert.ok(chrome['sec-ch-ua'].includes(`v="${major}"`), 'sec-ch-ua major matches UA');
+  assert.ok(PROFILES.chrome.label.includes(major));
+});
+
+test('version can be overridden per client by environment variable without code edits', async () => {
+  process.env.FINGERPRINT_CODEX_VERSION = '9.9.9';
+  const mod = await import(`../src/fingerprint.js?v=${Date.now()}`);
+  assert.equal(mod.clientVersion('codex'), '9.9.9');
+  assert.match(mod.PROFILES.codex.headers['user-agent'], /codex_cli_rs\/9\.9\.9/);
+  assert.equal(mod.PROFILES.codex.headers.version, '9.9.9');
+  delete process.env.FINGERPRINT_CODEX_VERSION;
+});
+
+test('malformed version override falls back to the built-in table', async () => {
+  process.env.FINGERPRINT_CODEX_VERSION = 'not a version';
+  const mod = await import(`../src/fingerprint.js?v=${Date.now()}x`);
+  assert.equal(mod.clientVersion('codex'), mod.CLIENT_VERSION_TABLE.codex);
+  delete process.env.FINGERPRINT_CODEX_VERSION;
 });

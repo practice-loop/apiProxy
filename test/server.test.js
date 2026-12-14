@@ -214,6 +214,15 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(adminScriptBody, /REFRESH_INTERVAL_MS = 15000/);
   assert.match(adminScriptBody, /自动识别并补齐末尾 \/v1/);
   assert.equal((await fetch(`${gatewayUrl}/admin/api/overview`)).status, 401);
+  assert.equal((await fetch(`${gatewayUrl}/admin/api/fingerprints`)).status, 401);
+  assert.equal((await fetch(`${gatewayUrl}/admin/api/fingerprints/sync`, { method: 'POST' })).status, 401);
+  const fingerprintStatus = await adminFetch(gatewayUrl, adminKey, '/fingerprints');
+  assert.equal(fingerprintStatus.status, 200);
+  const fingerprintData = await fingerprintStatus.json();
+  assert.equal(fingerprintData.profiles.length, 18);
+  assert.equal(fingerprintData.profiles.filter((item) => item.automatic).length, 11);
+  assert.equal(fingerprintData.mode, 'manual');
+  assert.equal((await adminFetch(gatewayUrl, adminKey, '/fingerprints/settings', { method: 'PUT', body: JSON.stringify({ enabled: false }) })).status, 404);
   const rejected = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
   assert.equal(rejected.status, 401);
   // Client-visible models require enabled routes; environment upstream model names are not exposed.

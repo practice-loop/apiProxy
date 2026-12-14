@@ -11,6 +11,7 @@ let refreshSequence = 0;
 let activeRefreshController = null;
 let lastSuccessfulRefresh = 0;
 let refreshInterval = null;
+let fingerprintPoll = null;
 const refreshStatus = document.querySelector('#refresh-status');
 const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
 const content = document.querySelector('#content');
@@ -24,7 +25,7 @@ const FINGERPRINT_LABELS = {
   'claude-code': 'Claude Code', opencode: 'OpenCode', zcode: 'ZCode', deepseek: 'DeepSeek Harness',
   hermes: 'Hermes Agent', minis: 'MiniS', workbuddy: 'WorkBuddy', cursor: 'Cursor', pi: 'pi / omp',
   qoder: 'Qoder', kilo: 'Kilo Code', cline: 'Cline', roo: 'Roo Code', trae: 'Trae',
-  copilot: 'GitHub Copilot', grok: 'Grok CLI', chrome: 'Chrome 131（浏览器）', node: 'Node 默认'
+  copilot: 'GitHub Copilot', grok: 'Grok CLI', chrome: 'Chrome（浏览器）', node: 'Node 默认'
 };
 
 function esc(value) {
@@ -99,12 +100,14 @@ async function refreshData({ render = true } = {}) {
   const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`, { signal: controller.signal });
   const supportKey = listPage === 'routes' ? 'upstreams' : listPage === 'upstreams' ? 'routes' : null;
   try {
-    const [overview, requests, currentList, supportList] = await Promise.all([
+    const [overview, requests, currentList, supportList, fingerprints] = await Promise.all([
       api('/overview', { signal: controller.signal }), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`, { signal: controller.signal }),
       listPage ? loadList(listPage) : Promise.resolve(null),
-      supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null)
+      supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null),
+      state.page === 'settings' ? api('/fingerprints', { signal: controller.signal }) : Promise.resolve(null)
     ]);
     if (sequence !== refreshSequence) return false;
+    if (fingerprints) state.fingerprints = fingerprints;
     state.overview = overview;
     if (listPage) {
       state[listPage] = currentList.data;
@@ -258,16 +261,49 @@ function renderRequests() {
     <div class="table-card"><div class="table-toolbar"><div><h2>请求明细 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>只保存耗时、状态和 token 统计，不保存请求正文。</p></div><label class="search-box"><span>⌕</span><input id="request-search" value="${esc(query)}" placeholder="搜索模型、渠道、请求 ID" aria-label="搜索请求记录"></label></div>
     ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型</th><th>渠道</th><th>状态</th><th>耗时</th><th>输入 tokens</th><th>输出 tokens</th><th>时间</th></tr></thead><tbody>${rows.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td>${esc(item.public_model ?? '—')}</td><td>${esc(item.upstream_name ?? '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td>${fmtNumber(item.duration_ms)} ms</td><td>${fmtNumber(item.input_tokens)}</td><td>${fmtNumber(item.output_tokens)}</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('overview', result)}` : emptyState('↗', '没有匹配的请求', '更改搜索词或等待新的请求记录。')}</div>`;
 }
+function renderFingerprintSettings() {
+  const data = state.fingerprints;
+  if (!data) return '<section class="panel" id="fingerprint-panel"><div class="panel-title">客户端版本同步</div><p>登录后读取版本状态。</p></section>';
+  const last = data.last;
+  const result = last ? ({ updated: '已更新并热加载', unchanged: '版本已是最新', partial: '部分来源查询失败', failed: '同步失败，保留旧版本' }[last.status] ?? last.status) : '尚未检查';
+  const failures = Object.entries(last?.errors ?? {});
+  const changes = Object.entries(last?.changes ?? {});
+  return `<section class="panel" id="fingerprint-panel" style="margin-top:18px"><div class="panel-header"><div><div class="panel-title">客户端版本同步</div><p class="panel-subtitle">手动检查官方稳定版。通过版本校验后热加载，新请求立即采用，无需重启。</p></div></div>
+    <div class="form-actions"><button class="button button-primary" data-action="fingerprint-sync" ${data.running ? 'disabled' : ''}>${data.running ? `正在检查 ${data.progress}/${data.total}` : '立即检查并同步'}</button></div>
+    <p role="status" class="field-hint">同步方式：手动 · 最近检查：${esc(fmtDate(last?.checked_at))} · ${esc(data.running ? '检查中' : result)}</p>
+    ${data.startup_error || last?.error ? `<p class="form-error">${esc(data.startup_error || last.error)}</p>` : ''}
+    ${changes.length ? `<p class="field-hint">${last.status === 'failed' ? '未应用的候选版本' : '最近版本变化'}：${changes.map(([name, item]) => `${esc(name)} ${esc(item.old)} → ${esc(item.new)}`).join('；')}</p>` : ''}
+    ${failures.length ? `<p class="form-error">${failures.map(([name, error]) => `${esc(name)}：${esc(error)}`).join('；')}</p>` : ''}
+    <div class="table-wrap"><table><thead><tr><th>客户端</th><th>当前生效版本</th><th>发行来源</th><th>维护方式</th></tr></thead><tbody>${data.profiles.map((item) => `<tr><td>${esc(item.label)}</td><td class="cell-mono">${esc(item.effective_version)}</td><td>${esc(item.source ? item.source.package || item.source.repo || (item.source.publisher ? item.source.publisher + '.' + item.source.extension : 'Chrome Stable') : '来源待核实')}</td><td>${item.automatic ? '可手动同步' : '手动维护'}</td></tr>`).join('')}</tbody></table></div>
+    <p class="field-hint">这里只同步版本标识，TLS 与 HTTP/2 配置保持现有实现；无法确认来源的客户端不自动改号。</p></section>`;
+}
+function pollFingerprintSync() {
+  clearTimeout(fingerprintPoll);
+  if (!state.fingerprints?.running || state.page !== 'settings' || !state.token || document.hidden) return;
+  fingerprintPoll = setTimeout(async () => {
+    try {
+      if (state.page !== 'settings' || !state.token || document.hidden) return;
+      const data = await api('/fingerprints');
+      if (state.page !== 'settings' || !state.token) return;
+      state.fingerprints = data;
+      const panel = document.querySelector('#fingerprint-panel');
+      if (panel) panel.outerHTML = renderFingerprintSettings();
+      pollFingerprintSync();
+    } catch (error) { toast(error.message, 'error'); }
+  }, 2000);
+}
+
 function renderSettings() {
   return `${heading('管理设置', '更改控制台访问密码，或导入导出渠道与模型路由配置。')}
     <section class="settings-grid"><article class="panel settings-card"><div class="panel-title">管理员访问密码</div><p class="panel-subtitle">密码长度至少 6 个非空白字符，使用独立随机盐和 scrypt 哈希保存。</p><form id="password-form" class="form-grid"><label class="field"><span class="field-label">当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label><label class="field"><span class="field-label">新密码</span><input name="new_password" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span class="field-label">确认新密码</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required></label><div class="form-error" id="password-error"></div><button class="button button-primary" type="submit">保存新密码</button></form></article>
-      <article class="panel settings-card"><div class="panel-title">渠道与路由配置</div><p class="panel-subtitle">导出上游渠道与模型路由别名的 JSON 文件；API Key 不会写入导出文件。导入会合并配置，匹配现有渠道时保留本地凭据，新渠道请在 JSON 的对应渠道中填写 api_key。</p><div class="form-actions"><button class="button button-secondary" data-action="export-config">导出配置 JSON</button><button class="button button-primary" data-action="import-config">导入配置 JSON</button><input id="config-import-file" type="file" accept="application/json,.json" hidden></div><p class="field-hint">导入会新增或更新文件中的渠道与路由，不会删除当前配置或客户端访问密钥。</p></article></section>`;
+      <article class="panel settings-card"><div class="panel-title">渠道与路由配置</div><p class="panel-subtitle">导出上游渠道与模型路由别名的 JSON 文件；API Key 不会写入导出文件。导入会合并配置，匹配现有渠道时保留本地凭据，新渠道请在 JSON 的对应渠道中填写 api_key。</p><div class="form-actions"><button class="button button-secondary" data-action="export-config">导出配置 JSON</button><button class="button button-primary" data-action="import-config">导入配置 JSON</button><input id="config-import-file" type="file" accept="application/json,.json" hidden></div><p class="field-hint">导入会新增或更新文件中的渠道与路由，不会删除当前配置或客户端访问密钥。</p></article></section>${renderFingerprintSettings()}`;
 }
 function renderPage({ animate = true } = {}) {
   content.classList.toggle('is-updating', !animate);
   document.querySelector('#crumb-title').textContent = titles[state.page];
   const renderers = { overview: renderOverview, upstreams: renderUpstreams, routes: renderRoutes, keys: renderKeys, requests: renderRequests, settings: renderSettings };
   content.innerHTML = renderers[state.page]();
+  if (state.page === 'settings') pollFingerprintSync();
   const search = document.querySelector('#table-search');
   if (search) search.value = state.queries[state.page] ?? '';
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.page === state.page));
@@ -492,6 +528,17 @@ document.querySelector('#content').addEventListener('click', async (event) => {
   if (!button) return;
   const { action, id } = button.dataset;
   if (action === 'retry-load') { try { await refreshData(); } catch (error) { toast(error.message, 'error'); } return; }
+  if (action === 'fingerprint-sync') {
+    button.disabled = true;
+    try {
+      state.fingerprints = await api('/fingerprints/sync', { method: 'POST' });
+      const panel = document.querySelector('#fingerprint-panel');
+      if (panel && state.page === 'settings') panel.outerHTML = renderFingerprintSettings();
+      pollFingerprintSync();
+      toast('已开始检查官方发行版本');
+    } catch (error) { toast(error.message, 'error'); button.disabled = false; }
+    return;
+  }
   if (action === 'export-config') {
     try {
       const config = await api('/settings/config');
@@ -619,7 +666,7 @@ document.querySelector('#content').addEventListener('input', (event) => {
   }, 220);
 });
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
-document.addEventListener('visibilitychange', autoRefreshIfStale);
+document.addEventListener('visibilitychange', () => { autoRefreshIfStale(true); pollFingerprintSync(); });
 window.addEventListener('focus', autoRefreshIfStale);
 
 if (state.token) {

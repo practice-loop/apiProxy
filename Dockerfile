@@ -5,6 +5,8 @@ RUN apk add --no-cache su-exec
 WORKDIR /app
 COPY package.json ./
 COPY src ./src
+# Manual version sync validates candidate headers in an isolated Node process.
+COPY test/fingerprint.test.js ./test/
 COPY public ./public
 COPY scripts/docker-entrypoint.sh scripts/healthcheck.mjs ./scripts/
 RUN sed -i 's/\r$//' scripts/docker-entrypoint.sh && chmod +x scripts/docker-entrypoint.sh \

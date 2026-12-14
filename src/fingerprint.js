@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 const PASSTHROUGH_HEADERS = [
   'user-agent', 'accept', 'accept-language',
   'originator', 'version', 'session_id', 'x-client-name', 'x-client-version',
@@ -36,22 +38,40 @@ const RUSTLS_TLS = {
   ALPNProtocols: ['h2', 'http/1.1']
 };
 
+const VERSION_MANIFEST = JSON.parse(readFileSync(new URL('./fingerprint-versions.json', import.meta.url), 'utf8'));
+let CLIENT_VERSIONS = Object.freeze({ ...VERSION_MANIFEST.versions });
+if (process.env.FINGERPRINT_VERSIONS_FILE) {
+  const saved = JSON.parse(readFileSync(process.env.FINGERPRINT_VERSIONS_FILE, 'utf8'));
+  CLIENT_VERSIONS = Object.freeze({ ...CLIENT_VERSIONS, ...saved.versions });
+}
+
+function clientVersion(name, fallback = CLIENT_VERSIONS[name]) {
+  const envName = `FINGERPRINT_${String(name).replace(/[^a-z0-9]+/gi, '_').toUpperCase()}_VERSION`;
+  const override = process.env[envName];
+  const version = override && /^[0-9][0-9A-Za-z.+-]{0,39}$/.test(override) ? override : fallback;
+  return version || CLIENT_VERSIONS.codex;
+}
+
+function chromeMajor() {
+  return String(clientVersion('chrome')).split('.')[0] || '160';
+}
+
 const CHROME_H2 = { headerTableSize: 65536, enablePush: false, initialWindowSize: 6291456, maxHeaderListSize: 262144, maxConcurrentStreams: 1000 };
-const BROWSER_HEADERS = {
+const browserHeaders = () => ({
   'accept-language': 'en-US,en;q=0.9',
-  'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+  'sec-ch-ua': `"Chromium";v="${chromeMajor()}", "Not_A Brand";v="24", "Google Chrome";v="${chromeMajor()}"`,
   'sec-ch-ua-mobile': '?0',
   'sec-ch-ua-platform': '"Windows"'
-};
+});
 
-export const PROFILES = {
+function createProfiles() { return {
   auto: { label: '自动（透传客户端 UA，缺失时用 Codex）', passthrough: true, fallback: 'codex', tls: RUSTLS_TLS, h2: CHROME_H2 },
   passthrough: { label: '原样透传客户端请求头', passthrough: true, tls: RUSTLS_TLS, h2: CHROME_H2 },
   codex: {
     label: 'Codex CLI',
     headers: {
-      'user-agent': 'codex_cli_rs/0.50.0 (Windows 11; x86_64) codex-cli/0.50.0',
-      originator: 'codex_cli_rs', version: '0.50.0',
+      'user-agent': `codex_cli_rs/${clientVersion('codex')} (Windows 11; x86_64) codex-cli/${clientVersion('codex')}`,
+      originator: 'codex_cli_rs', version: clientVersion('codex'),
       accept: 'text/event-stream', 'openai-beta': 'responses=experimental'
     },
     tls: RUSTLS_TLS, h2: CHROME_H2
@@ -59,33 +79,33 @@ export const PROFILES = {
   'claude-code': {
     label: 'Claude Code',
     headers: {
-      'user-agent': 'claude-cli/1.0.71 (external, cli)', 'x-app': 'cli',
+      'user-agent': `claude-cli/${clientVersion('claude-code')} (external, cli)`, 'x-app': 'cli',
       'anthropic-version': '2023-06-01',
       'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14',
       'anthropic-dangerous-direct-browser-access': 'true'
     },
     tls: RUSTLS_TLS, h2: CHROME_H2
   },
-  opencode: { label: 'OpenCode', headers: { 'user-agent': 'opencode/0.6.3 (linux x64)', 'x-opencode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  zcode: { label: 'ZCode', headers: { 'user-agent': 'ZCode/1.2.0 (darwin arm64)', 'x-zcode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  deepseek: { label: 'DeepSeek Harness', headers: { 'user-agent': 'DeepSeek-Harness/1.0.4', 'x-client-name': 'deepseek-harness' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  hermes: { label: 'Hermes Agent', headers: { 'user-agent': 'HermesAgent/0.9.2', 'x-client-name': 'hermes' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  minis: { label: 'MiniS', headers: { 'user-agent': 'MiniS/1.0.3', 'x-client-name': 'minis' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  workbuddy: { label: 'WorkBuddy', headers: { 'user-agent': 'WorkBuddy/2.1.0', 'x-client-name': 'workbuddy' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  cursor: { label: 'Cursor', headers: { 'user-agent': 'Cursor/0.48.5 (darwin arm64)', 'x-cursor-client-version': '0.48.5', 'x-cursor-client-type': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  pi: { label: 'pi / omp', headers: { 'user-agent': 'pi/0.9.4 (omp)', 'x-client-name': 'pi' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  qoder: { label: 'Qoder', headers: { 'user-agent': 'Qoder/0.9.1', 'x-client-name': 'qoder' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  kilo: { label: 'Kilo Code', headers: { 'user-agent': 'Kilo-Code/1.4.2', 'x-client-name': 'kilo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  cline: { label: 'Cline', headers: { 'user-agent': 'Cline/3.4.1', 'x-client-name': 'cline' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  roo: { label: 'Roo Code', headers: { 'user-agent': 'Roo-Code/3.24.0', 'x-client-name': 'roo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  trae: { label: 'Trae', headers: { 'user-agent': 'Trae/1.3.0', 'x-client-name': 'trae' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  copilot: { label: 'GitHub Copilot', headers: { 'user-agent': 'GitHubCopilot/1.250.0 (darwin arm64)', 'x-client-name': 'copilot' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  grok: { label: 'Grok CLI', headers: { 'user-agent': 'grok-cli/0.1.6', 'x-client-name': 'grok' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  opencode: { label: 'OpenCode', headers: { 'user-agent': `opencode/${clientVersion('opencode')} (linux x64)`, 'x-opencode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  zcode: { label: 'ZCode', headers: { 'user-agent': `ZCode/${clientVersion('zcode')} (darwin arm64)`, 'x-zcode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  deepseek: { label: 'DeepSeek Harness', headers: { 'user-agent': `DeepSeek-Harness/${clientVersion('deepseek')}`, 'x-client-name': 'deepseek-harness' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  hermes: { label: 'Hermes Agent', headers: { 'user-agent': `HermesAgent/${clientVersion('hermes')}`, 'x-client-name': 'hermes' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  minis: { label: 'MiniS', headers: { 'user-agent': `MiniS/${clientVersion('minis')}`, 'x-client-name': 'minis' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  workbuddy: { label: 'WorkBuddy', headers: { 'user-agent': `WorkBuddy/${clientVersion('workbuddy')}`, 'x-client-name': 'workbuddy' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  cursor: { label: 'Cursor', headers: { 'user-agent': `Cursor/${clientVersion('cursor')} (darwin arm64)`, 'x-cursor-client-version': clientVersion('cursor'), 'x-cursor-client-type': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  pi: { label: 'pi / omp', headers: { 'user-agent': `pi/${clientVersion('pi')} (omp)`, 'x-client-name': 'pi' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  qoder: { label: 'Qoder', headers: { 'user-agent': `Qoder/${clientVersion('qoder')}`, 'x-client-name': 'qoder' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  kilo: { label: 'Kilo Code', headers: { 'user-agent': `Kilo-Code/${clientVersion('kilo')}`, 'x-client-name': 'kilo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  cline: { label: 'Cline', headers: { 'user-agent': `Cline/${clientVersion('cline')}`, 'x-client-name': 'cline' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  roo: { label: 'Roo Code', headers: { 'user-agent': `Roo-Code/${clientVersion('roo')}`, 'x-client-name': 'roo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  trae: { label: 'Trae', headers: { 'user-agent': `Trae/${clientVersion('trae')}`, 'x-client-name': 'trae' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  copilot: { label: 'GitHub Copilot', headers: { 'user-agent': `GitHubCopilot/${clientVersion('copilot')} (darwin arm64)`, 'x-client-name': 'copilot' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  grok: { label: 'Grok CLI', headers: { 'user-agent': `grok-cli/${clientVersion('grok')}`, 'x-client-name': 'grok' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
   chrome: {
-    label: 'Chrome 131（浏览器）',
+    label: `Chrome ${chromeMajor()}（浏览器）`,
     headers: {
-      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      accept: 'application/json', ...BROWSER_HEADERS,
+      'user-agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${clientVersion('chrome')} Safari/537.36`,
+      accept: 'application/json', ...browserHeaders(),
       'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-site',
       'accept-encoding': 'gzip, deflate, br, zstd'
     },
@@ -94,7 +114,30 @@ export const PROFILES = {
   node: { label: 'Node 默认', headers: {}, tls: undefined, h2: undefined }
 };
 
+}
+export let PROFILES = createProfiles();
 export const PROFILE_NAMES = Object.keys(PROFILES);
+export let CLIENT_VERSION_TABLE = CLIENT_VERSIONS;
+export { clientVersion };
+
+export function applyClientVersions(versions) {
+  const next = { ...CLIENT_VERSIONS };
+  for (const [name, version] of Object.entries(versions)) {
+    if (!Object.hasOwn(next, name) || typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) throw new Error('Invalid client version: ' + name);
+    next[name] = version;
+  }
+  const previous = CLIENT_VERSIONS;
+  CLIENT_VERSIONS = Object.freeze(next);
+  try {
+    const profiles = createProfiles();
+    for (const [name, profile] of Object.entries(profiles)) {
+      if (profile.headers?.['user-agent'] && /[\r\n]/.test(profile.headers['user-agent'])) throw new Error('Invalid User-Agent: ' + name);
+    }
+    PROFILES = profiles;
+    CLIENT_VERSION_TABLE = CLIENT_VERSIONS;
+  } catch (error) { CLIENT_VERSIONS = previous; throw error; }
+}
+
 
 export function resolveProfile(name) {
   const key = typeof name === 'string' ? name.trim().toLowerCase() : '';

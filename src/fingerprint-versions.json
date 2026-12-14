@@ -1,0 +1,37 @@
+{
+  "versions": {
+    "codex": "0.177.4",
+    "claude-code": "2.1.346",
+    "opencode": "1.19.6",
+    "zcode": "4.0.0",
+    "deepseek": "1.0.4",
+    "hermes": "1.0.3",
+    "minis": "1.0.3",
+    "workbuddy": "2.1.0",
+    "cursor": "0.48.5",
+    "pi": "0.70.6",
+    "qoder": "0.9.1",
+    "kilo": "7.8.40",
+    "cline": "4.1.28",
+    "roo": "3.54.0",
+    "trae": "1.3.0",
+    "copilot": "1.0.125",
+    "grok": "0.1.6",
+    "chrome": "160.0.8195.19"
+  },
+  "sources": {
+    "codex": {"type":"npm","package":"@openai/codex"},
+    "claude-code": {"type":"npm","package":"@anthropic-ai/claude-code"},
+    "opencode": {"type":"npm","package":"opencode-ai"},
+    "zcode": {"type":"github","repo":"zai-org/ZCode"},
+    "hermes": {"type":"github","repo":"NousResearch/hermes-agent"},
+    "pi": {"type":"npm","package":"@mariozechner/pi"},
+    "kilo": {"type":"npm","package":"@kilocode/cli"},
+    "cline": {"type":"vscode","publisher":"saoudrizwan","extension":"claude-dev"},
+    "roo": {"type":"vscode","publisher":"RooVeterinaryInc","extension":"roo-cline"},
+    "copilot": {"type":"npm","package":"@github/copilot"},
+    "chrome": {"type":"chrome","platform":"win64","channel":"stable"}
+  },
+  "manual_profiles": ["deepseek", "minis", "workbuddy", "cursor", "qoder", "trae", "grok"],
+  "manual_note": "Unverified legacy profile versions: preserved from the original configuration, not claimed to be latest. DeepSeek official release endpoint returned 404; other identities need verified product-to-release mapping."
+}
