@@ -1060,14 +1060,6 @@ server.on('error', (error) => {
 server.keepAliveTimeout = 65_000;
 server.listen(config.port, config.host, () => {
   console.log(`responses-compat-gateway listening on http://${config.host}:${config.port}`);
-  // Refresh model lists in the background; this also probes transports so HTTP/2 quirks are learned early.
-  setTimeout(() => {
-    for (const summary of store.listUpstreams()) {
-      if (!summary.enabled) continue;
-      const row = store.getUpstream(summary.id);
-      if (row) discoverAndStore(row).catch((error) => console.warn(`model discovery for ${summary.name} failed: ${error.message}`));
-    }
-  }, 1500).unref();
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   try { store.flushPending(); } catch { /* best effort */ }
