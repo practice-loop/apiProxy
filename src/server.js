@@ -200,15 +200,28 @@ function selectWeightedRoute(model, routes) {
   state.set(selected.route.id, selected.score - total); weightState.set(model, state); return selected.route;
 }
 const FASTEST_MIN_SAMPLES = 3;
+const SPEED_ROUTE_COOLDOWNS = new Map();
+const SPEED_ROUTE_COOLDOWN_MS = 30_000;
 function selectFastestRoute(model, routes) {
-  const untrained = routes.filter((route) => (route.latency_samples ?? 0) < FASTEST_MIN_SAMPLES);
+  const now = Date.now();
+  for (const [routeId, until] of SPEED_ROUTE_COOLDOWNS) if (until <= now) SPEED_ROUTE_COOLDOWNS.delete(routeId);
+  const available = routes.filter((route) => !SPEED_ROUTE_COOLDOWNS.has(route.id));
+  const oldestCooldown = Math.min(...routes.map((route) => SPEED_ROUTE_COOLDOWNS.get(route.id) ?? Infinity));
+  const candidates = available.length ? available : routes.filter((route) => SPEED_ROUTE_COOLDOWNS.get(route.id) === oldestCooldown);
+  if (candidates.length < 2) return candidates[0] ?? routes[0];
+  const untrained = candidates.filter((route) => (route.latency_samples ?? 0) < FASTEST_MIN_SAMPLES);
   if (untrained.length) {
     const leastSamples = Math.min(...untrained.map((route) => route.latency_samples ?? 0));
     return selectWeightedRoute(model, untrained.filter((route) => (route.latency_samples ?? 0) === leastSamples));
   }
-  const fastest = Math.min(...routes.map((route) => route.latency_ms ?? Infinity));
-  const tied = routes.filter((route) => (route.latency_ms ?? Infinity) <= fastest + 0.001);
+  const fastest = Math.min(...candidates.map((route) => route.latency_ms ?? Infinity));
+  const tied = candidates.filter((route) => (route.latency_ms ?? Infinity) <= fastest + 0.001);
   return tied.length === 1 ? tied[0] : selectWeightedRoute(model, tied);
+}
+function observeSpeedRouteResult(route, status) {
+  if (route?.route_kind !== 'speed') return;
+  if (status >= 200 && status < 300) { SPEED_ROUTE_COOLDOWNS.delete(route.id); return; }
+  if (status === 429 || status >= 500) SPEED_ROUTE_COOLDOWNS.set(route.id, Date.now() + SPEED_ROUTE_COOLDOWN_MS);
 }
 function legacyRoute(model) {
   if (!config.legacyUpstream || !config.legacyUpstreamKey || !config.legacyModels.includes(model)) return null;
@@ -225,7 +238,7 @@ function pickRoute(model, identity) {
     const routes = store.getSpeedRoutesForModel(model);
     if (routes.length >= 2 && new Set(routes.map((route) => route.upstream_id)).size >= 2) selected = selectFastestRoute(model, routes);
     else return null;
-    if (selected) selected.route_kind = 'speed';
+    if (selected) { selected.route_kind = 'speed'; selected.route_id = selected.id; }
   } else {
     const routes = store.getRoutesForModel(model);
     if (routes.length) selected = selectWeightedRoute(model, routes);
@@ -363,7 +376,7 @@ async function streamResponses(upstream, res, requestId, model, includeUsage, si
 }
 async function handleChat(req, res, requestId, identity) {
   const started = Date.now(); let input; let selected = null; let logged = false;
-  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  const log = (status, usage) => { if (logged) return; logged = true; observeSpeedRouteResult(selected, status); recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return json(res, error.status ?? 400, errorBody(error.message, 'invalid_request_error', error.code)); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return json(res, 400, errorBody('Request body must contain model and be a JSON object', 'invalid_request_error')); }
   selected = pickRoute(input.model, identity);
@@ -525,7 +538,7 @@ async function pipeRawResponse(upstream, res, requestId, log, abort) {
 }
 async function handleInbound(req, res, requestId, identity, format) {
   const started = Date.now(); let input = null; let selected = null; let logged = false;
-  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  const log = (status, usage) => { if (logged) return; logged = true; observeSpeedRouteResult(selected, status); recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return failJson(res, format, error.status ?? 400, error.message, 'invalid_request_error', error.code); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return failJson(res, format, 400, 'Request body must contain model and be a JSON object'); }
   selected = pickRoute(input.model, identity);
