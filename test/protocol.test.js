@@ -3,6 +3,48 @@ import assert from 'node:assert/strict';
 import { chatRequestToResponses, chatRequestToAnthropic, anthropicToChatCompletion, responsesToChatCompletion, parseResponsesSse } from '../src/protocol.js';
 import { adaptRequest } from '../src/adapt.js';
 
+test('all five reasoning effort levels stay intact across OpenAI, Responses and Anthropic adapters', () => {
+  const budgets = { low: 1024, medium: 4096, high: 8192 };
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    const responses = adaptRequest({ protocol: 'responses', upstream_model: 'provider-model' }, {
+      model: 'public-model', messages: [{ role: 'user', content: 'think' }], reasoning_effort: effort
+    }, 'openai');
+    assert.equal(responses.reasoning.effort, effort);
+
+    const anthropicFromChat = adaptRequest({ protocol: 'anthropic', upstream_model: 'provider-model' }, {
+      model: 'public-model', messages: [{ role: 'user', content: 'think' }], max_tokens: 20000, reasoning_effort: effort
+    }, 'openai');
+    if (budgets[effort]) assert.equal(anthropicFromChat.thinking.budget_tokens, budgets[effort]);
+    else assert.equal(anthropicFromChat.output_config.effort, effort);
+
+    const anthropic = adaptRequest({ protocol: 'anthropic', upstream_model: 'provider-model' }, {
+      model: 'public-model', input: 'think', max_output_tokens: 20000, reasoning: { effort }
+    }, 'responses');
+    if (budgets[effort]) assert.equal(anthropic.thinking.budget_tokens, budgets[effort]);
+    else assert.equal(anthropic.output_config.effort, effort);
+
+    const chat = adaptRequest({ protocol: 'openai', upstream_model: 'provider-model' }, {
+      model: 'public-model', input: 'think', reasoning: { effort }
+    }, 'responses');
+    assert.equal(chat.reasoning_effort, effort);
+    assert.equal(chat.reasoning.effort, effort);
+
+    const fromAnthropic = adaptRequest({ protocol: 'responses', upstream_model: 'provider-model' }, {
+      model: 'public-model', max_tokens: 20000, output_config: { effort }, messages: [{ role: 'user', content: 'think' }]
+    }, 'anthropic');
+    assert.equal(fromAnthropic.reasoning.effort, effort);
+  }
+});
+
+test('cross-protocol conversion rejects unknown reasoning effort before sending upstream', () => {
+  assert.throws(() => adaptRequest({ protocol: 'openai' }, {
+    model: 'm', input: 'think', reasoning: { effort: 'none' }
+  }, 'responses'), /reasoning\.effort does not support 'none'/);
+  assert.throws(() => adaptRequest({ protocol: 'responses' }, {
+    model: 'm', messages: [{ role: 'user', content: 'think' }], reasoning_effort: 'ultra'
+  }, 'openai'), /reasoning_effort does not support 'ultra'/);
+});
+
 test('Responses-only behavior flags reject cross-protocol conversion explicitly', () => {
   for (const field of ['include', 'max_tool_calls', 'truncation', 'background', 'store', 'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'service_tier', 'metadata']) {
     assert.throws(() => adaptRequest({ protocol: 'openai', upstream_model: 'm' }, { model: 'm', input: 'hello', [field]: field === 'include' ? ['reasoning.encrypted_content'] : true }, 'responses'), new RegExp(`Responses option ${field}`));

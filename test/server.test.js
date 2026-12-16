@@ -43,8 +43,8 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
     if (req.url === '/v1/models' && req.method === 'GET') {
       const agent = req.headers['x-api-key'] ?? req.headers.authorization;
       const lists = {
-        'Bearer channel-a-secret': ['model-a', 'model-a-mini'],
-        'Bearer channel-b-secret': ['model-b'],
+        'Bearer channel-a-secret': ['model-a', 'model-a-mini', 'latency-slow'],
+        'Bearer channel-b-secret': ['model-b', 'latency-fast'],
         'Bearer openai-native-secret': ['openai-native', 'openai-second'],
         'anthropic-native-secret': ['claude-native', 'claude-haiku']
       };
@@ -54,6 +54,14 @@ test('control plane manages encrypted upstreams, weighted routes and all-model c
       return;
     }
     seen.push({ url: req.url, headers: req.headers, authorization: req.headers.authorization, apiKey: req.headers['x-api-key'], anthropicVersion: req.headers['anthropic-version'], userAgent: req.headers['user-agent'], body: body ? JSON.parse(body) : {} });
+    if (['latency-slow', 'latency-fast'].includes(seen.at(-1).body.model)) {
+      const model = seen.at(-1).body.model;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      setTimeout(() => {
+        if (!res.destroyed) res.end(JSON.stringify({ id: `resp_${model}`, status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: model }] }], usage: { input_tokens: 1, output_tokens: 1 } }));
+      }, model === 'latency-fast' ? 8 : 70);
+      return;
+    }
     if (seen.at(-1).body.model === 'concurrency-upstream-model') {
       concurrentActive += 1;
       concurrentPeak = Math.max(concurrentPeak, concurrentActive);
@@ -303,6 +311,7 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(keyResponse.status, 201);
   const clientKey = await keyResponse.json();
   assert.equal(clientKey.allowed_models, null);
+  assert.equal(clientKey.routing_mode, 'weighted');
   assert.match(clientKey.token, /^gw_[a-f0-9]{12}\.[A-Za-z0-9_-]{43}$/);
   assert.equal('secret_hash' in clientKey, false);
   const copyKey = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(clientKey.id)}/copy`, { method: 'POST' });
@@ -740,8 +749,125 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const importedConfigResponse = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(portable) });
   if (importedConfigResponse.status !== 200) throw new Error(await importedConfigResponse.text());
   const importedResult = await importedConfigResponse.json();
-  assert.deepEqual(importedResult, { imported: true, upstreams: 1, routes: 1 });
+  assert.deepEqual(importedResult, { imported: true, upstreams: 1, routes: 1, speed_routes: 0 });
   const importedModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
   assert.equal(importedModels.data.some((model) => model.id === 'portable-alias'), true);
   assert.equal(importedModels.data.some((model) => model.id === 'portable-model'), false);
+
+  const directA = await addRoute(channelA.id, 'model-a', 1, 'gdmin');
+  const directB = await addRoute(channelB.id, 'model-b', 1, 'gdmin');
+  assert.equal(directA.public_model, 'gdmin');
+  assert.equal(directB.public_model, 'gdmin');
+  async function addSpeedRoute(upstreamId, upstreamModel) {
+    const response = await adminFetch(gatewayUrl, adminKey, '/speed-routes', {
+      method: 'POST', body: JSON.stringify({ public_model: 'gdmin', upstream_id: upstreamId, upstream_model: upstreamModel })
+    });
+    assert.equal(response.status, 201);
+    return response.json();
+  }
+  const speedSlow = await addSpeedRoute(channelA.id, 'latency-slow');
+  const speedFast = await addSpeedRoute(channelB.id, 'latency-fast');
+  const duplicateSpeedRoute = await adminFetch(gatewayUrl, adminKey, '/speed-routes', {
+    method: 'POST', body: JSON.stringify({ public_model: 'gdmin', upstream_id: channelA.id, upstream_model: 'latency-slow' })
+  });
+  assert.equal(duplicateSpeedRoute.status, 409);
+  const groupedSpeedRoutes = await (await adminFetch(gatewayUrl, adminKey, '/speed-routes')).json();
+  assert.equal(groupedSpeedRoutes.data.length, 1);
+  assert.equal(groupedSpeedRoutes.data[0].public_model, 'gdmin');
+  assert.deepEqual(groupedSpeedRoutes.data[0].members.map((route) => route.upstream_model).sort(), ['latency-fast', 'latency-slow']);
+  const unknownSpeedModel = await adminFetch(gatewayUrl, adminKey, '/speed-routes', {
+    method: 'POST', body: JSON.stringify({ public_model: 'gdmin', upstream_id: channelA.id, upstream_model: 'not-discovered' })
+  });
+  assert.equal(unknownSpeedModel.status, 400);
+  const weightedKeyResponse = await adminFetch(gatewayUrl, adminKey, '/keys', {
+    method: 'POST', body: JSON.stringify({ name: 'direct-mapping', routing_mode: 'weighted' })
+  });
+  assert.equal(weightedKeyResponse.status, 201);
+  const weightedKey = await weightedKeyResponse.json();
+  const fastestKeyResponse = await adminFetch(gatewayUrl, adminKey, '/keys', {
+    method: 'POST', body: JSON.stringify({ name: 'latency-first', routing_mode: 'fastest' })
+  });
+  assert.equal(fastestKeyResponse.status, 201);
+  const fastestKey = await fastestKeyResponse.json();
+  assert.equal(fastestKey.routing_mode, 'fastest');
+  const directModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${weightedKey.token}` } })).json();
+  const fastestModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${fastestKey.token}` } })).json();
+  assert.equal(directModels.data.some((model) => model.id === 'gdmin'), true);
+  assert.equal(fastestModels.data.some((model) => model.id === 'gdmin'), true);
+  assert.equal(fastestModels.data.some((model) => model.id === 'shared-model'), false);
+  for (let index = 0; index < 8; index += 1) {
+    const response = await fetch(`${gatewayUrl}/v1/responses`, {
+      method: 'POST', headers: { authorization: `Bearer ${fastestKey.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gdmin', input: 'train-latency' })
+    });
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const metricDb = new DatabaseSync(join(tempDir, 'gateway.db'));
+  const metrics = metricDb.prepare(`SELECT r.upstream_model, l.sample_count, l.ewma_ms FROM speed_latency l
+    JOIN speed_routes r ON r.id=l.route_id WHERE r.public_model='gdmin' ORDER BY r.upstream_model`).all();
+  assert.equal(metrics.length, 2, JSON.stringify(metrics));
+  assert.ok(metrics.every((row) => row.sample_count >= 3), JSON.stringify(metrics));
+  const best = metrics.reduce((a, b) => a.ewma_ms < b.ewma_ms ? a : b);
+  assert.equal(best.upstream_model, 'latency-fast');
+  assert.ok(metrics.find((row) => row.upstream_model === 'latency-fast').ewma_ms < metrics.find((row) => row.upstream_model === 'latency-slow').ewma_ms);
+  metricDb.close();
+  const beforeFastCall = seen.length;
+  const fastResponse = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${fastestKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gdmin', input: 'select-fast' })
+  });
+  assert.equal(fastResponse.status, 200);
+  await fastResponse.arrayBuffer();
+  const fastRequest = seen.slice(beforeFastCall);
+  assert.equal(fastRequest.filter((entry) => entry.body.model.startsWith('latency-')).length, 1);
+  assert.equal(fastRequest.some((entry) => entry.body.model === 'latency-fast'), true);
+  assert.equal(fastRequest.some((entry) => entry.body.model === 'latency-slow'), false);
+  const directStart = seen.length;
+  const directCall = await fetch(`${gatewayUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${weightedKey.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gdmin', input: 'select-direct' })
+  });
+  assert.equal(directCall.status, 200);
+  await directCall.arrayBuffer();
+  const directRequest = seen.slice(directStart).filter((entry) => ['model-a', 'model-b'].includes(entry.body.model));
+  assert.equal(directRequest.length, 1);
+  assert.equal(seen.slice(directStart).some((entry) => entry.body.model.startsWith('latency-')), false);
+  const invalidMode = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(fastestKey.id)}/routing-mode`, {
+    method: 'PATCH', body: JSON.stringify({ routing_mode: 'race' })
+  });
+  assert.equal(invalidMode.status, 400);
+  const modeUpdate = await adminFetch(gatewayUrl, adminKey, `/keys/${encodeURIComponent(fastestKey.id)}/routing-mode`, {
+    method: 'PATCH', body: JSON.stringify({ routing_mode: 'weighted' })
+  });
+  assert.equal((await modeUpdate.json()).routing_mode, 'weighted');
+  const keyList = await (await adminFetch(gatewayUrl, adminKey, '/keys')).json();
+  assert.equal(keyList.data.find((key) => key.id === fastestKey.id).routing_mode, 'weighted');
+  const importedRawModels = await adminFetch(gatewayUrl, adminKey, `/upstreams/${encodeURIComponent(rawChannel.id)}/import`, { method: 'POST', body: JSON.stringify({ models: ['raw-fast-model'] }) });
+  assert.equal(importedRawModels.status, 200);
+  const rawModelList = await (await adminFetch(gatewayUrl, adminKey, `/upstreams/${encodeURIComponent(rawChannel.id)}/models`)).json();
+  assert.deepEqual(rawModelList.data.map((row) => row.model_id), ['raw-fast-model']);
+  const rawSpeedRoute = await adminFetch(gatewayUrl, adminKey, '/speed-routes', {
+    method: 'POST', body: JSON.stringify({ public_model: 'raw-speed', upstream_id: rawChannel.id, upstream_model: 'raw-fast-model' })
+  });
+  assert.equal(rawSpeedRoute.status, 201);
+
+  const configExport = await (await adminFetch(gatewayUrl, adminKey, '/settings/config')).json();
+  assert.equal(configExport.speed_routes.some((route) => route.public_model === 'raw-speed' && route.upstream_model === 'raw-fast-model'), true);
+  const configImport = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(configExport) });
+  assert.equal(configImport.status, 200);
+  assert.equal((await configImport.json()).speed_routes, 3);
+
+  const rawModelIsolationKeyResponse = await adminFetch(gatewayUrl, adminKey, '/keys', {
+    method: 'POST', body: JSON.stringify({ name: 'raw-speed-isolation', routing_mode: 'fastest' })
+  });
+  const rawModelIsolationKey = await rawModelIsolationKeyResponse.json();
+  assert.equal(rawModelIsolationKeyResponse.status, 201);
+  const isolatedFastModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: `Bearer ${rawModelIsolationKey.token}` } })).json();
+  assert.equal(isolatedFastModels.data.some((model) => model.id === 'raw-speed'), false);
+
+  const legacyImport = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify({ format: 'relay-gateway-config', version: 1, upstreams: [], routes: [] }) });
+  assert.equal(legacyImport.status, 200);
+  assert.equal((await legacyImport.json()).speed_routes, 0);
 });

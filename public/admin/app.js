@@ -13,7 +13,7 @@ let lastSuccessfulRefresh = 0;
 let refreshInterval = null;
 let fingerprintPoll = null;
 const refreshStatus = document.querySelector('#refresh-status');
-const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
+const state = { routeView: 'direct', speedRoutes: [], token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
 const content = document.querySelector('#content');
 const authBackdrop = document.querySelector('#auth-backdrop');
 const modalBackdrop = document.querySelector('#modal-backdrop');
@@ -100,14 +100,16 @@ async function refreshData({ render = true } = {}) {
   const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`, { signal: controller.signal });
   const supportKey = listPage === 'routes' ? 'upstreams' : listPage === 'upstreams' ? 'routes' : null;
   try {
-    const [overview, requests, currentList, supportList, fingerprints] = await Promise.all([
+    const [overview, requests, currentList, supportList, fingerprints, speedRoutes] = await Promise.all([
       api('/overview', { signal: controller.signal }), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`, { signal: controller.signal }),
       listPage ? loadList(listPage) : Promise.resolve(null),
       supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null),
-      state.page === 'settings' ? api('/fingerprints', { signal: controller.signal }) : Promise.resolve(null)
+      state.page === 'settings' ? api('/fingerprints', { signal: controller.signal }) : Promise.resolve(null),
+      state.page === 'routes' ? api(`/speed-routes?page=${state.pageNo.speedRoutes ?? 1}&page_size=100`, { signal: controller.signal }) : Promise.resolve(null)
     ]);
     if (sequence !== refreshSequence) return false;
     if (fingerprints) state.fingerprints = fingerprints;
+    if (speedRoutes) { state.speedRoutes = speedRoutes.data; state.listResults.speedRoutes = speedRoutes; }
     state.overview = overview;
     if (listPage) {
       state[listPage] = currentList.data;
@@ -157,11 +159,13 @@ function startAutoRefresh() {
 async function refreshList(key = state.page) {
   const serial = (state.listRequestSeq[key] ?? 0) + 1;
   state.listRequestSeq[key] = serial;
-  const result = await api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=10&q=${encodeURIComponent(state.queries[key] ?? '')}`);
+  const endpoint = key === 'speedRoutes' ? 'speed-routes' : key;
+  const pageSize = key === 'speedRoutes' ? 100 : 10;
+  const result = await api(`/${endpoint}?page=${state.pageNo[key] ?? 1}&page_size=${pageSize}&q=${encodeURIComponent(state.queries[key] ?? '')}`);
   if (serial !== state.listRequestSeq[key]) return;
   state[key] = result.data;
   state.listResults[key] = result;
-  state.searchIndex[key] = result.data.map((item) => SEARCH_FIELDS[key].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
+  state.searchIndex[key] = result.data.map((item) => (SEARCH_FIELDS[key] ?? Object.keys(item)).map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
   renderPage({ animate: false });
 }
 function heading(title, subtitle, action = '') {
@@ -233,24 +237,70 @@ function renderUpstreams() {
     <div class="panel" style="margin-top:15px"><div class="panel-title">分发方式</div><div class="panel-subtitle">同一公开模型绑定多个启用路由后，网关按权重执行平滑加权轮询。修改渠道或路由开关后即时生效，不需重启。</div></div>`;
 }
 function renderRoutes() {
+  const tabs = `<div class="form-actions" style="justify-content:flex-start;margin-bottom:14px"><button class="button ${state.routeView === 'direct' ? 'button-primary' : 'button-secondary'}" data-action="route-view" data-view="direct">单模型别名映射</button><button class="button ${state.routeView === 'speed' ? 'button-primary' : 'button-secondary'}" data-action="route-view" data-view="speed">多渠道最快路由</button></div>`;
+  if (state.routeView === 'speed') {
+    const rows = state.speedRoutes.map((group) => `<tr><td class="cell-primary"><strong>${esc(group.public_model)}</strong><small class="muted">${fmtNumber(group.enabled_members)}/${fmtNumber(group.total_members)} 渠道启用</small></td><td colspan="4"><div class="speed-members">${group.members.map((route) => `<div class="speed-member"><div class="provider-copy"><strong>${esc(route.upstream_name)}</strong><small>${esc(route.upstream_model)}</small></div><span>${route.latency_samples ? `<span class="key-prefix">${fmtNumber(route.latency_ms)} ms</span><small class="muted"> · ${fmtNumber(route.latency_samples)} 次成功</small>` : '<span class="muted">尚无样本</span>'}</span>${badge(route.effective_enabled)}<div class="row-actions"><button class="action-button" data-action="speed-toggle" data-id="${esc(route.id)}" data-enabled="${!route.enabled}">${route.enabled ? '停用' : '启用'}</button><button class="action-button danger" data-action="speed-delete" data-id="${esc(route.id)}">删除</button></div></div>`).join('')}</div></td></tr>`).join('');
+    const result = state.listResults.speedRoutes ?? { total: 0, page: 1, page_size: 100 };
+    return `${heading('模型路由', '第二种独立配置：将多个渠道的不同上游模型加入同一个公开别名，客户端请求时按成功请求延迟选择一路。', '<button class="button button-primary" data-action="add-speed-route">＋ 添加最快路由成员</button>')}${tabs}<div class="table-card"><div class="table-toolbar"><div><h2>最快路由成员 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>同一个模型名下集中显示各渠道成员；需有两个不同渠道的启用成员才会展示给最快模式密钥。每个请求只调用一个渠道。</p></div></div>${rows ? `<div class="table-wrap"><table><thead><tr><th>客户端模型名 / 分组</th><th colspan="4">该名称下的渠道成员、近期耗时和状态</th></tr></thead><tbody>${rows}</tbody></table></div>${serverPager('speedRoutes', result)}` : emptyState('⚡','尚无最快路由成员','新增多个渠道的模型成员，并为它们填写相同的客户端模型名。','<button class="button button-primary button-small" data-action="add-speed-route">添加最快路由成员</button>')}</div>`;
+  }
   const action = '<button class="button button-primary" data-action="add-route"><span>＋</span> 添加模型路由</button>';
   const items = state.routes;
   const result = state.listResults.routes ?? { total: 0, page: 1, page_size: 10 };
   const rows = items.map((route) => `<tr><td><input type="checkbox" data-route-select value="${esc(route.id)}" aria-label="选择路由 ${esc(route.public_model)}"></td><td class="cell-primary">${esc(route.public_model)}</td><td><div class="provider-copy"><strong>${esc(route.upstream_name)}</strong><small>${esc(route.upstream_model)}</small></div></td><td><span class="key-prefix">${fmtNumber(route.weight)}</span></td><td>${badge(route.effective_enabled)}</td><td>${fmtDate(route.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="edit-route" data-id="${esc(route.id)}">编辑</button><button class="action-button danger" data-action="delete-route" data-id="${esc(route.id)}">删除</button></div></td></tr>`).join('');
   const bulk = '<div class="bulk-actions"><label><input type="checkbox" data-select-page="routes"> 选择本页</label><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="enable">批量启用</button><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="disable">批量停用</button><button class="button button-danger button-small" data-action="bulk-routes" data-bulk-action="delete">批量删除</button></div>';
-  return `${heading('模型路由', '配置客户端可见的模型别名、上游映射和分发权重。', action)}
-     <div class="table-card"><div class="table-toolbar"><div><h2>显式路由 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>权重越高，平滑轮询中分配到的请求比例越大。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.routes ?? '')}" placeholder="搜索模型、渠道" aria-label="搜索路由"></label></div>
-        ${result.total ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${serverPager('routes', result)}` : emptyState('⌘', '还没有模型路由', '先从渠道勾选导入模型，或手动添加模型路由。', state.upstreams.length ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}
-    </div><div class="panel" style="margin-top:15px"><div class="panel-title">路由示例</div><div class="panel-subtitle"><span class="code-inline">public-model → channel/model-id</span>。多个渠道可共用一个公开别名，例如 <span class="code-inline">fast-model → Provider A/model-x</span> 与 <span class="code-inline">fast-model → Provider B/model-y</span>，然后按权重分发。</div></div>`;
+  return `${heading('模型路由', '第一种独立配置：一个客户端模型名映射到一个指定渠道与指定上游模型。', action)}${tabs}<div class="table-card"><div class="table-toolbar"><div><h2>单模型别名映射 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>此处仅维护普通权重路由，不与“多渠道最快路由”配置混用。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.routes ?? '')}" placeholder="搜索模型、渠道" aria-label="搜索路由"></label></div>${result.total ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${serverPager('routes', result)}` : emptyState('⌘', '还没有单模型路由', '配置每个客户端模型名单独指向的上游模型。', state.upstreams.length ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}</div>`;
 }
+function speedRouteForm() {
+  const channels = state.upstreams.filter((item) => item.enabled && (item.protocol !== 'raw' || item.model_count > 0));
+  if (!channels.length) { toast('先添加并启用渠道，并拉取模型或导入模型清单', 'error'); return; }
+  const options = channels.map((item) => `<option value="${esc(item.id)}">${esc(item.name)} · ${esc(item.protocol)}</option>`).join('');
+  openModal('添加最快路由成员', 'FASTEST ROUTE MEMBER', `<form class="form-grid">
+    <label class="field"><span class="field-label">客户端模型名</span><input name="public_model" required maxlength="160" placeholder="gdmin" autofocus><span class="field-hint">同组成员填写相同名称，例如 A/deepseek 和 B/gemini 都映射为 gdmin。</span></label>
+    <label class="field"><span class="field-label">上游渠道</span><select name="upstream_id" data-speed-upstream required>${options}</select></label>
+    <label class="field"><span class="field-label">该渠道已发现的模型</span><select name="upstream_model" data-speed-model required disabled><option value="">正在读取上游模型列表…</option></select><span class="field-hint" data-speed-hint>从所选渠道自动读取模型列表；模型名不需要手动输入。</span></label>
+    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit" disabled>保存路由成员</button></div>
+  </form>`, async (formData) => {
+    const result = await api('/speed-routes', { method: 'POST', body: JSON.stringify({ public_model: formData.get('public_model'), upstream_id: formData.get('upstream_id'), upstream_model: formData.get('upstream_model') }) });
+    closeModal(); await refreshData(); state.routeView = 'speed'; renderPage(); toast('最快路由成员已保存');
+  });
+  const upstreamSelect = modalBody.querySelector('[data-speed-upstream]');
+  const modelSelect = modalBody.querySelector('[data-speed-model]');
+  const hint = modalBody.querySelector('[data-speed-hint]');
+  const submit = modalBody.querySelector('[type="submit"]');
+  const loadModels = async () => {
+    const channel = state.upstreams.find((item) => item.id === upstreamSelect.value);
+    if (!channel) return;
+    upstreamSelect.disabled = true; modelSelect.disabled = true; submit.disabled = true;
+    modelSelect.innerHTML = '<option value="">正在读取上游模型列表…</option>';
+    hint.textContent = '从所选渠道自动读取模型列表；模型名不需要手动输入。';
+    try {
+      let result = await api(`/upstreams/${encodeURIComponent(channel.id)}/models`);
+      if (!result.data.length) {
+        if (channel.protocol === 'raw') throw new Error('该 Raw 渠道没有 /models 端点；先在渠道页导入模型清单，再回此处选择。');
+        hint.textContent = '尚无缓存模型，正在向该渠道请求 /models…';
+        await api(`/upstreams/${encodeURIComponent(channel.id)}/discover`, { method: 'POST' });
+        result = await api(`/upstreams/${encodeURIComponent(channel.id)}/models`);
+      }
+      modelSelect.innerHTML = result.data.map((row) => `<option value="${esc(row.model_id)}">${esc(row.display_name || row.model_id)} · ${esc(row.model_id)}</option>`).join('');
+      modelSelect.disabled = result.data.length === 0; submit.disabled = result.data.length === 0;
+      hint.textContent = result.data.length ? `已自动读取 ${result.data.length} 个上游模型。` : '该渠道未返回模型列表，无法在此处建立最快路由成员。';
+    } catch (error) {
+      modelSelect.innerHTML = '<option value="">模型列表读取失败</option>';
+      hint.textContent = `自动读取失败：${error.message}`;
+    } finally { upstreamSelect.disabled = false; }
+  };
+  upstreamSelect.addEventListener('change', loadModels);
+  loadModels();
+}
+
 function renderKeys() {
-  const action = '<button class="button button-secondary" data-action="bulk-delete-keys">批量删除</button><button class="button button-primary" data-action="add-key"><span>＋</span> 批量创建密钥</button>';
+  const action = '<button class="button button-secondary" data-action="bulk-delete-keys">批量删除</button><button class="button button-primary" data-action="add-key"><span>＋</span> 创建访问密钥</button>';
   const items = state.keys;
   const result = state.listResults.keys ?? { total: 0, page: 1, page_size: 10 };
-  const rows = items.map((key) => `<tr><td><input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}"></td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models"><span class="muted">全部已启用路由模型</span></td><td>${badge(true, '有效', '已删除')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions"><button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button><button class="action-button danger" data-action="delete-key" data-id="${esc(key.id)}">删除</button></div></td></tr>`).join('');
-  return `${heading('访问密钥', '密钥自动覆盖全部已启用的模型路由；支持重复复制和直接删除。', action)}
-    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>所有密钥可访问全部已启用路由；新增路由即时生效。删除后密钥立即失效并从列表移除。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.keys ?? '')}" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
-        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${serverPager('keys', result)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
+  const rows = items.map((key) => `<tr><td><input type="checkbox" data-key-select value="${esc(key.id)}" aria-label="选择密钥 ${esc(key.name)}"></td><td><div class="cell-primary">${esc(key.name)}</div><small class="muted">创建于 ${fmtDate(key.created_at)}</small></td><td><code class="key-prefix">gw_${esc(key.prefix)}.…</code></td><td class="access-models"><span class="muted">所选方式下全部已启用模型</span></td><td><select data-key-mode="${esc(key.id)}" aria-label="${esc(key.name)} 的路由方式"><option value="weighted" ${key.routing_mode === 'weighted' ? 'selected' : ''}>单模型映射</option><option value="fastest" ${key.routing_mode === 'fastest' ? 'selected' : ''}>多渠道最快</option></select></td><td>${badge(true, '有效', '已删除')}</td><td>${fmtDate(key.last_used_at)}</td><td><div class="row-actions"><button class="action-button" data-action="copy-key" data-id="${esc(key.id)}">复制</button><button class="action-button danger" data-action="delete-key" data-id="${esc(key.id)}">删除</button></div></td></tr>`).join('');
+  return `${heading('访问密钥', '密钥仅访问所选路由方式下已启用的模型；支持随时切换方式、重复复制和直接删除。', action)}
+    <div class="table-card"><div class="table-toolbar"><div><h2>客户端密钥 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>每把密钥只使用其选定的路由配置；对应模式下新增启用路由后即时生效。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.keys ?? '')}" placeholder="搜索名称或前缀" aria-label="搜索密钥"></label></div>
+        ${result.total ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>路由方式</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="8">没有匹配的密钥</td></tr>'}</tbody></table></div>${serverPager('keys', result)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">客户端 Base URL</div><div class="panel-subtitle"><span class="code-inline">http://你的网关地址/v1</span> · 端点：<span class="code-inline">/chat/completions</span> 和 <span class="code-inline">/models</span></div></div>`;
 }
 function renderRequests() {
@@ -296,7 +346,7 @@ function pollFingerprintSync() {
 function renderSettings() {
   return `${heading('管理设置', '更改控制台访问密码，或导入导出渠道与模型路由配置。')}
     <section class="settings-grid"><article class="panel settings-card"><div class="panel-title">管理员访问密码</div><p class="panel-subtitle">密码长度至少 6 个非空白字符，使用独立随机盐和 scrypt 哈希保存。</p><form id="password-form" class="form-grid"><label class="field"><span class="field-label">当前密码</span><input name="current_password" type="password" autocomplete="current-password" required></label><label class="field"><span class="field-label">新密码</span><input name="new_password" type="password" autocomplete="new-password" minlength="6" required></label><label class="field"><span class="field-label">确认新密码</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required></label><div class="form-error" id="password-error"></div><button class="button button-primary" type="submit">保存新密码</button></form></article>
-      <article class="panel settings-card"><div class="panel-title">渠道与路由配置</div><p class="panel-subtitle">导出上游渠道与模型路由别名的 JSON 文件；API Key 不会写入导出文件。导入会合并配置，匹配现有渠道时保留本地凭据，新渠道请在 JSON 的对应渠道中填写 api_key。</p><div class="form-actions"><button class="button button-secondary" data-action="export-config">导出配置 JSON</button><button class="button button-primary" data-action="import-config">导入配置 JSON</button><input id="config-import-file" type="file" accept="application/json,.json" hidden></div><p class="field-hint">导入会新增或更新文件中的渠道与路由，不会删除当前配置或客户端访问密钥。</p></article></section>${renderFingerprintSettings()}`;
+      <article class="panel settings-card"><div class="panel-title">渠道与路由配置</div><p class="panel-subtitle">导出上游渠道与模型路由别名的 JSON 文件（含单模型路由和多渠道最快路由）；API Key 不会写入导出文件。导入会合并配置，匹配现有渠道时保留本地凭据，新渠道请在 JSON 的对应渠道中填写 api_key。</p><div class="form-actions"><button class="button button-secondary" data-action="export-config">导出配置 JSON</button><button class="button button-primary" data-action="import-config">导入配置 JSON</button><input id="config-import-file" type="file" accept="application/json,.json" hidden></div><p class="field-hint">导入会新增或更新文件中的渠道与路由，不会删除当前配置或客户端访问密钥。</p></article></section>${renderFingerprintSettings()}`;
 }
 function renderPage({ animate = true } = {}) {
   content.classList.toggle('is-updating', !animate);
@@ -423,14 +473,15 @@ function routeForm(route = null) {
 }
 function keyForm() {
   openModal('创建访问密钥', 'CLIENT ACCESS', `<form class="form-grid">
-    <label class="field"><span class="field-label">密钥名称（每行一个）</span><textarea name="names" required placeholder="production-app\nstaging-app" autofocus></textarea><span class="field-hint">可一次创建多把密钥，最多 100 把。创建后可在列表中重复复制。</span></label>
-    <div class="field"><span class="field-label">可调用模型</span><span class="field-hint">默认拥有全部模型权限：密钥自动跟随所有已启用路由，之后新增的路由同样立即可用，无需重新生成。</span></div>
-    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit">批量生成</button></div>
+    <label class="field"><span class="field-label">密钥名称</span><input name="name" required maxlength="120" placeholder="production-app" autofocus><span class="field-hint">每次操作创建一把密钥；创建后可独立调整路由方式。</span></label>
+    <label class="field"><span class="field-label">路由方式</span><select name="routing_mode"><option value="weighted">单模型别名映射</option><option value="fastest">多渠道最快路由</option></select><span class="field-hint">单模型映射只使用第一类路由配置；多渠道最快只使用第二类独立配置，每次选一个渠道，不并发重复调用。</span></label>
+    <div class="field"><span class="field-label">可调用模型</span><span class="field-hint">默认拥有所选路由方式下全部已启用模型的访问权限；新增对应方式的路由后即时可用，无需重新生成密钥。</span></div>
+    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit">生成一把密钥</button></div>
   </form>`, async (formData) => {
-    const names = String(formData.get('names') ?? '').split(/[\n\r,]/).map((name) => name.trim()).filter(Boolean);
-    if (!names.length || names.length > 100) throw new Error('密钥名称数量需为 1–100');
-    const created = await api('/keys/bulk', { method: 'POST', body: JSON.stringify({ keys: names.map((name) => ({ name })) }) });
-    closeModal(); await refreshData(); showCreatedKeys(created.data); toast(`已创建 ${created.data.length} 把访问密钥`);
+    const name = String(formData.get('name') ?? '').trim();
+    if (!name || name.length > 120) throw new Error('密钥名称需为 1–120 个字符');
+    const created = await api('/keys', { method: 'POST', body: JSON.stringify({ name, routing_mode: formData.get('routing_mode') }) });
+    closeModal(); await refreshData(); showCreatedKeys([created]); toast('已创建 1 把访问密钥');
   });
 }
 async function importSelectedModels(upstream) {
@@ -575,6 +626,10 @@ document.querySelector('#content').addEventListener('click', async (event) => {
       await refreshData(); toast(`渠道“${upstream.name}”已${button.dataset.enabled === 'true' ? '启用' : '停用'}`);
     }
     if (action === 'delete-upstream' && upstream) await removeItem(`/upstreams/${encodeURIComponent(id)}`, `删除“${upstream.name}”并一并删除它的模型路由`, '上游渠道已删除');
+    if (action === 'route-view') { state.routeView = button.dataset.view; renderPage(); return; }
+    if (action === 'add-speed-route') { speedRouteForm(); return; }
+    if (action === 'speed-toggle') { await api(`/speed-routes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ enabled: button.dataset.enabled === 'true' }) }); await refreshData(); return; }
+    if (action === 'speed-delete') { if (!window.confirm('删除此最快路由成员？')) return; await api(`/speed-routes/${encodeURIComponent(id)}`, { method: 'DELETE' }); await refreshData(); return; }
     if (action === 'add-route') routeForm();
     if (action === 'edit-route' && route) routeForm(route);
     if (action === 'delete-route' && route) await removeItem(`/routes/${encodeURIComponent(id)}`, `删除模型路由“${route.public_model}”`, '模型路由已删除');
@@ -604,6 +659,17 @@ document.querySelector('#content').addEventListener('click', async (event) => {
 });
 document.querySelector('#content').addEventListener('change', async (event) => {
   if (event.target.matches('[data-select-page="routes"]')) document.querySelectorAll('[data-route-select]').forEach((input) => { input.checked = event.target.checked; });
+  if (event.target.matches('[data-key-mode]')) {
+    const select = event.target;
+    const previous = select.dataset.previousMode ?? (select.value === 'fastest' ? 'weighted' : 'fastest');
+    select.disabled = true;
+    try {
+      await api(`/keys/${encodeURIComponent(select.dataset.keyMode)}/routing-mode`, { method: 'PATCH', body: JSON.stringify({ routing_mode: select.value }) });
+      select.dataset.previousMode = select.value;
+      toast(`路由方式已切换为${select.value === 'fastest' ? '多渠道最快路由' : '单模型别名映射'}`);
+    } catch (error) { select.value = previous; toast(error.message, 'error'); }
+    finally { select.disabled = false; }
+  }
   if (event.target.id === 'config-import-file' && event.target.files?.[0]) {
     const file = event.target.files[0];
     try {

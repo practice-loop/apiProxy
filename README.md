@@ -30,7 +30,7 @@ npm test
 npm start
 ```
 
-打开 `http://127.0.0.1:8787/admin`，使用 `admin / 123456` 登录，在“上游渠道”创建渠道，保存后会自动拉取上游模型列表，再点“选择导入”或“导入全部”把它生成为“模型路由”别名。只有模型路由里的别名会暴露给客户端。在“访问密钥”填写名称即可生成客户端 API key：默认拥有全部模型路由权限，不必逐个选择模型，新增路由自动生效；也可选用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
+打开 `http://127.0.0.1:8787/admin`，使用 `admin / 123456` 登录，在“上游渠道”创建渠道，保存后会自动拉取上游模型列表，再点“选择导入”或“导入全部”把它生成为模型路由别名。“单模型别名映射”和“多渠道最快路由”分别配置；最快路由在同一公开别名下组合多个渠道成员。创建访问密钥时选择路由方式，每把密钥只访问该模式下启用的公开模型，之后可在密钥列表切换模式；每次操作创建一把密钥。也可选用 `PROXY_API_KEY`。OpenAI SDK 的 Base URL 为 `http://127.0.0.1:8787/v1`。
 
 上游凭据加密密钥 `MASTER_KEY` 可以是**任意非空字符串**（1 个字符也行，例如 `314452`）：64 位十六进制按原始 AES-256 密钥使用，其他长度走 scrypt 派生出 256 位密钥，两者都加密为 AES-256-GCM。留空时首次使用会自动生成并保存到 `${DATABASE_PATH}.master-key`（默认 `data/gateway.db.master-key`）。首尾空白和成对引号会被去掉。数据库、此密钥文件及 SQLite WAL 应一同纳入受控持久化备份；更换 `MASTER_KEY` 后旧凭据将无法解密，控制台重新保存一次上游 API key 即可。Docker Compose 的 `gateway-data` volume 保存数据库与密钥文件。
 
@@ -64,9 +64,9 @@ taskkill /PID <pid> /F
 - **模型自动发现**：保存渠道后自动请求上游 `/models`（Anthropic 走 `/v1/models`）并缓存，作为“选择导入/导入全部”的候选清单；发现结果本身不对外暴露，也不参与路由。
 - **一键导入（可选）**：用“导入全部”或“选择导入”把上游模型批量生成为显式路由；“公开模型名前缀”留空时别名就等于上游模型 ID。上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
 - **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
-- **访问密钥**：填写名称即可批量生成 `gw_...` key，自动访问全部已启用模型路由；新路由即时生效。支持重复复制，旧密钥首次复制时自动换发并使旧 token 失效；删除后立即失效并从列表移除。
+- **访问密钥**：每次填写名称并选择“单模型别名映射”或“多渠道最快路由”，生成一把 `gw_...` key；客户端模型列表和请求按密钥模式隔离。密钥可在列表中切换模式；该模式下新增启用路由后即时生效。支持重复复制，旧密钥首次复制时自动换发并使旧 token 失效；删除后立即失效并从列表移除。
 - **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥；默认滚动保留 30 天，支持按三字符以上内容快速检索。
-- **管理设置**：修改至少 6 位的管理员密码；导出/合并导入渠道与模型路由 JSON。导出文件不含 API Key；导入时匹配现有渠道会沿用本机密钥，新渠道可在 JSON 中填 `api_key`。不导入客户端访问密钥。
+- **管理设置**：修改至少 6 位的管理员密码；导出/合并导入渠道、单模型路由与多渠道最快路由 JSON。导出文件不含 API Key；导入时匹配现有渠道会沿用本机密钥，新渠道可在 JSON 中填 `api_key`。不导入客户端访问密钥。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
 
 ## 客户端指纹伪装（绕过上游客户端白名单）
@@ -120,6 +120,7 @@ taskkill /PID <pid> /F
 | role=`tool` 的 `tool_call_id` / `content` | `function_call_output` | user `tool_result` |
 | `tools[].function.parameters` | `tools[].parameters` | `tools[].input_schema` |
 | `max_tokens` / `max_completion_tokens` | `max_output_tokens` | `max_tokens` |
+| `reasoning_effort`（`low`、`medium`、`high`、`xhigh`、`max`） | `reasoning.effort` | low/medium/high 映射为 thinking budget；xhigh/max 写入 `output_config.effort` |
 | `stop` | 当前 adapter 返回不支持字段错误 | `stop_sequences` |
 | Responses 输出/usage | Chat `message` / `usage` | Anthropic `content` / `usage` |
 | `stream=true` | SSE event 转 Chat chunks | Anthropic SSE event 转 Chat chunks |
@@ -143,7 +144,7 @@ claude-model   Provider C  claude-sonnet      1
 
 **只按路由提供服务**：对外模型集合完全等于已启用的模型路由别名。添加渠道只会扩充“可导入的候选模型”，不会让客户端直接看到或调用上游原名；未在模型路由中出现的模型 ID 返回 403。需要“公开别名 → 上游模型”改名、或给同一别名配置多渠道权重时，配置显式路由。
 
-多个启用渠道使用同一公开别名时，网关按权重执行平滑加权轮询，并把 `model` 改写成所选渠道的上游 ID。关闭渠道或路由会立即影响候选池；`GET /v1/models` 只列出可用公开别名，所有客户端 key 共用这组启用路由。
+**单模型别名映射**延续权重分发：多个启用渠道可共用同一公开别名，按权重执行平滑加权轮询。**多渠道最快路由**在独立配置中按公开名称分组，至少两个不同启用渠道才对最快模式密钥可见；按成功请求延迟 EWMA 选择单个上游，学习期优先采样记录较少的成员。关闭渠道或成员后立即影响候选池。`GET /v1/models` 按代理密钥选择的路由方式返回公开别名集合。
 
 当前不会对推理请求自动故障转移或重发。超时后上游是否已经执行无法从网关侧确定，重发会带来重复调用；失败记录保留在控制台统计中。
 
@@ -153,7 +154,7 @@ claude-model   Provider C  claude-sonnet      1
 - 入站断连会取消上游请求。上游 deadline 超时按 504 记账，SSE 会发送协议错误事件并正常结束流，Raw 透传只关闭响应流；客户端断连按 499 记账，HTTP/2 单流 reset 不会停用同一连接上的其他请求。
 - 非 Raw SSE 保留公开模型别名；Raw 的状态、响应头（含 `Retry-After`）和响应字节流继续直通。普通上游 429 也向客户端传递 `Retry-After`。
 - Anthropic cache-read 与 cache-creation token 纳入 Chat `prompt_tokens` 和 `total_tokens`；缓存细项保留在 `prompt_tokens_details`。Responses 的正式 incomplete 结果按上游状态映射，不误报为完整成功。
-- Chat 转 Anthropic 时，推理预算高于客户端显式 `max_tokens` 会返回参数错误；未显式给出上限时，按 effort 设置合理的上游上限。
+- reasoning effort 支持 `low`、`medium`、`high`、`xhigh`、`max` 五档。Chat 与 Responses 间保留原档位；转为 Anthropic 时，low/medium/high 映射为 1024/4096/8192 token thinking budget，xhigh/max 原样写入 `output_config.effort`。显式 thinking budget 仍优先；低于推理预算的显式 `max_tokens` 会返回 400。
 
 ## API 路由
 
@@ -170,10 +171,12 @@ claude-model   Provider C  claude-sonnet      1
 | `/admin/api/upstreams/{id}/discover` | 请求上游 `/models` 并刷新缓存 |
 | `/admin/api/upstreams/{id}/import` | 可选：按模型批量创建显式路由，可传 `models`、`weight`、`prefix` |
 | `/admin/api/routes` | 模型路由 CRUD |
-| `/admin/api/keys` | 客户端 key 查询、创建、直接删除；`POST` 只需 `name`，传入的旧 `models` 字段不再限制访问 |
-| `/admin/api/keys/bulk` | 批量生成（`keys: [{ name }]` 默认全模型） |
-| `/admin/api/settings/config` | 导出渠道与模型路由 JSON；API Key 不包含在导出文件中 |
-| `/admin/api/settings/config/import` | 合并导入渠道与模型路由；匹配本地渠道保留已有凭据，新渠道记录可提供 `api_key` |
+| `/admin/api/speed-routes` | 多渠道最快路由成员配置；GET 返回按公开模型名聚合的分组，支持搜索分页 |
+| `/admin/api/keys` | 客户端 key 查询、单把创建及删除；创建可传 `routing_mode: weighted|fastest` |
+| `/admin/api/keys/bulk` | 批量生成（`keys: [{ name, routing_mode }]`） |
+| `/admin/api/keys/{id}/routing-mode` | 切换该密钥的路由方式 |
+| `/admin/api/settings/config` | 导出渠道、单模型路由与最快路由 JSON；API Key 不包含在导出文件中 |
+| `/admin/api/settings/config/import` | 合并导入渠道、单模型与最快路由；匹配本地渠道保留已有凭据，新渠道记录可提供 `api_key` |
 
 ## 鉴权与本地数据
 
@@ -219,7 +222,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 隐私脱敏覆盖结构化密钥字段与 URL 敏感值；内置邮箱规则限定匹配长度，自定义正则限制复杂度与重复上限。
 - 转换 SSE、Anthropic SSE 与 Raw 响应均等待客户端 drain 并传播断连；上游数据在背压期间暂停读取。
 - HTTP/2 冷启动先占用建连名额，再发起连接；同时建连与已就绪 session 均受单源池上限约束。
-- 访问密钥不再绑定模型 ACL：新旧密钥均动态访问所有已启用的显式模型路由；新增路由后现有密钥立即可用，停用路由后立即失去该模型访问权。旧密钥没有加密副本时，首次复制会重新生成 token 并让旧 token 失效；删除密钥会移除数据库记录并立即使 token 失效。
+- 访问密钥保留模型 ACL 的全模型策略，并新增 `routing_mode`：旧密钥迁移后默认为 `weighted`；新旧密钥只访问各自模式下的启用模型，模式可热切换。旧密钥没有加密副本时，首次复制会重新生成 token 并让旧 token 失效；删除密钥会移除数据库记录并立即使 token 失效。
 - 请求日志默认保留 30 天，分批清理；FTS5 trigram 加速检索，总览 24 小时数据改为单次日志分组扫描。
 - 修正 Anthropic SSE 多工具块索引，流式上游失败按 502 记录。
 - Raw 渠道透传原始请求路径、请求体及响应流；对外模型列表只来自模型路由别名。
@@ -229,6 +232,10 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 - 请求日志先规范化模型值，单条坏记录不会回滚同批正常请求日志；Responses 工具调用在终态补齐最终 arguments，并按输出索引重排结果。
 - 修复 Responses incomplete 终态、拒绝流 EOF 冒充成功、保留 reasoning-only 对话与 Anthropic 缓存 token usage；跨协议缺少等价语义时显式返回参数错误。
 - 对外模型集合收敛为模型路由别名：`/v1/models`、单模型查询和三种推理入口都只接受已启用路由的 `public_model`；上游发现的原名既不列出也不路由，按原名调用返回 403 `model_route_required`。
+- 模型路由提供两套彼此独立的配置页签。`单模型别名映射` 延续现有 `model_routes` 配置，一个客户端模型名绑定一个指定上游模型，多个映射按既有权重分发；`多渠道最快路由` 使用独立的 `speed_routes` 配置，同一客户端名称可聚合不同渠道、不同上游模型，例如 `gdmin → A/deepseek` 与 `gdmin → B/gemini`。两套数据不互相读取，也可配置相同公开名称。
+- 每把代理密钥单独选择调用方式，并可随时切换。单模型模式只使用普通模型路由；最快模式只使用最快路由成员，按该组成功请求延迟 EWMA 选择预计最快的单个渠道，每次请求不复制到其他渠道。新成员先各积累 3 次成功样本；学习阶段按样本最少优先，样本相同时以均匀轮转探索。
+- `/v1/models` 按密钥模式只返回对应配置集合。最快路由名称需至少有两个不同渠道的启用成员才会曝光和接受调用。管理员可在创建密钥时选择模式，在列表中随时切换；API 为 `PATCH /admin/api/keys/:id/routing-mode`。每次创建操作仅生成一把密钥。
+- 配置 JSON 导入/导出分别包含 `routes` 与 `speed_routes`；历史配置文件未提供 `speed_routes` 时按空集合导入。
 - 验证：`npm test`（覆盖客户端版本手动同步、校验与重启恢复、分帧边界/帧上限、HTTP/2 取消与单流 reset 隔离、原生流别名、流式与非流式 deadline、工具参数补齐、同一客户端密钥并发 20 请求与响应内容隔离、日志批量隔离和缓存 token）。
 
 ## 项目结构

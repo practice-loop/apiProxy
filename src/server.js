@@ -125,13 +125,17 @@ function apiKeyIdentity(req) {
   const row = store.getApiKeyByPrefix(match[1]);
   if (!row || !row.enabled || !constantHashMatches(token, row.secret_hash)) return null;
   store.touchApiKey(row.id);
-  return { prefix: row.prefix, legacy: false };
+  return { prefix: row.prefix, legacy: false, routingMode: row.routing_mode ?? 'weighted' };
 }
 function recordRequest(data) { try { store.recordRequest(data); } catch (error) { console.error(`request log write failed (${data.requestId}): ${error.message}`); } }
 function requireObject(body) { if (!body || typeof body !== 'object' || Array.isArray(body)) throw apiError(400, 'Request body must be a JSON object', 'invalid_body'); return body; }
 function validateName(value, label) { if (typeof value !== 'string' || !value.trim() || value.trim().length > 120) throw apiError(400, `${label} must contain 1–120 characters`, 'invalid_field'); return value.trim(); }
 function validateModel(value, label) { if (typeof value !== 'string' || !value.trim() || value.trim().length > 160 || /[\u0000-\u001f]/.test(value)) throw apiError(400, `${label} must contain 1–160 printable characters`, 'invalid_model'); return value.trim(); }
 function parseEnabled(value, fallback = true) { if (value === undefined) return fallback; if (typeof value !== 'boolean') throw apiError(400, 'enabled must be a boolean', 'invalid_field'); return value; }
+function parseRoutingMode(value = 'weighted') {
+  if (!['weighted', 'fastest'].includes(value)) throw apiError(400, 'routing_mode must be weighted or fastest', 'invalid_routing_mode');
+  return value;
+}
 function parseWeight(value, fallback = 1) { const weight = value === undefined ? fallback : Number(value); if (!Number.isInteger(weight) || weight < 1 || weight > 1000) throw apiError(400, 'weight must be an integer between 1 and 1000', 'invalid_weight'); return weight; }
 let adminChecks = 0;
 let adminBudget = 8;
@@ -177,11 +181,11 @@ function adminError(res, error) {
   return json(res, status, errorBody(status === 500 ? 'Internal admin API error' : error.message, status >= 500 ? 'internal_error' : 'invalid_request_error', error.code), status === 429 ? { 'retry-after': '1' } : {});
 }
 function modelResult(id) { return { id, object: 'model', created: 0, owned_by: 'gateway' }; }
-function getModelIds() {
-  return store.listPublicModels().sort();
+function getModelIds(identity) {
+  return store.listPublicModels(identity.routingMode ?? 'weighted').sort();
 }
 function listModels(res, identity, modelId = null) {
-  const visible = getModelIds();
+  const visible = getModelIds(identity);
   if (modelId) return visible.includes(modelId) ? json(res, 200, modelResult(modelId)) : json(res, 404, errorBody(`Model '${modelId}' not found`, 'invalid_request_error', 'model_not_found'));
   return json(res, 200, { object: 'list', data: visible.map(modelResult) });
 }
@@ -190,9 +194,21 @@ function selectWeightedRoute(model, routes) {
   const ordered = [...routes].sort((a, b) => a.id.localeCompare(b.id));
   let state = weightState.get(model); if (!state) state = new Map();
   const ids = new Set(ordered.map((route) => route.id)); for (const id of state.keys()) if (!ids.has(id)) state.delete(id);
-  const total = ordered.reduce((sum, route) => sum + route.weight, 0); let selected = null;
-  for (const route of ordered) { const score = (state.get(route.id) ?? 0) + route.weight; state.set(route.id, score); if (!selected || score > selected.score) selected = { route, score }; }
+  const routeWeight = (route) => Number.isInteger(route.weight) && route.weight > 0 ? route.weight : 1;
+  const total = ordered.reduce((sum, route) => sum + routeWeight(route), 0); let selected = null;
+  for (const route of ordered) { const score = (state.get(route.id) ?? 0) + routeWeight(route); state.set(route.id, score); if (!selected || score > selected.score) selected = { route, score }; }
   state.set(selected.route.id, selected.score - total); weightState.set(model, state); return selected.route;
+}
+const FASTEST_MIN_SAMPLES = 3;
+function selectFastestRoute(model, routes) {
+  const untrained = routes.filter((route) => (route.latency_samples ?? 0) < FASTEST_MIN_SAMPLES);
+  if (untrained.length) {
+    const leastSamples = Math.min(...untrained.map((route) => route.latency_samples ?? 0));
+    return selectWeightedRoute(model, untrained.filter((route) => (route.latency_samples ?? 0) === leastSamples));
+  }
+  const fastest = Math.min(...routes.map((route) => route.latency_ms ?? Infinity));
+  const tied = routes.filter((route) => (route.latency_ms ?? Infinity) <= fastest + 0.001);
+  return tied.length === 1 ? tied[0] : selectWeightedRoute(model, tied);
 }
 function legacyRoute(model) {
   if (!config.legacyUpstream || !config.legacyUpstreamKey || !config.legacyModels.includes(model)) return null;
@@ -205,13 +221,20 @@ function parsePrivacyColumn(value) {
 }
 function pickRoute(model, identity) {
   let selected = null;
-  const routes = store.getRoutesForModel(model);
-  if (routes.length) selected = selectWeightedRoute(model, routes);
-  else if (store.hasModelRoutes(model)) return null;
-  else if (identity.legacy && config.legacyModels.includes(model)) {
-    const legacy = legacyRoute(model);
-    if (legacy) return legacy;
-  } else return null;
+  if (identity.routingMode === 'fastest') {
+    const routes = store.getSpeedRoutesForModel(model);
+    if (routes.length >= 2 && new Set(routes.map((route) => route.upstream_id)).size >= 2) selected = selectFastestRoute(model, routes);
+    else return null;
+    if (selected) selected.route_kind = 'speed';
+  } else {
+    const routes = store.getRoutesForModel(model);
+    if (routes.length) selected = selectWeightedRoute(model, routes);
+    else if (store.hasModelRoutes(model)) return null;
+    else if (identity.legacy && config.legacyModels.includes(model)) {
+      const legacy = legacyRoute(model);
+      if (legacy) return legacy;
+    } else return null;
+  }
   if (selected) selected.privacy_config = parsePrivacyColumn(selected.privacy_config);
   return selected;
 }
@@ -340,7 +363,7 @@ async function streamResponses(upstream, res, requestId, model, includeUsage, si
 }
 async function handleChat(req, res, requestId, identity) {
   const started = Date.now(); let input; let selected = null; let logged = false;
-  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return json(res, error.status ?? 400, errorBody(error.message, 'invalid_request_error', error.code)); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return json(res, 400, errorBody('Request body must contain model and be a JSON object', 'invalid_request_error')); }
   selected = pickRoute(input.model, identity);
@@ -502,13 +525,13 @@ async function pipeRawResponse(upstream, res, requestId, log, abort) {
 }
 async function handleInbound(req, res, requestId, identity, format) {
   const started = Date.now(); let input = null; let selected = null; let logged = false;
-  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
+  const log = (status, usage) => { if (logged) return; logged = true; recordRequest({ requestId, keyPrefix: identity.prefix, publicModel: input?.model ?? null, upstreamId: selected?.upstream_id ?? null, upstreamName: selected?.upstream_name ?? null, routeId: selected?.id ?? null, routeKind: selected?.route_kind === 'speed' ? 'speed' : 'direct', status, durationMs: Date.now() - started, inputTokens: usage?.prompt_tokens ?? 0, outputTokens: usage?.completion_tokens ?? 0 }); };
   try { input = await readBody(req); } catch (error) { log(error.status ?? 400); return failJson(res, format, error.status ?? 400, error.message, 'invalid_request_error', error.code); }
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') { log(400); return failJson(res, format, 400, 'Request body must contain model and be a JSON object'); }
   selected = pickRoute(input.model, identity);
   if (!selected) {
-    const explicit = store.hasModelRoutes(input.model);
-    const known = explicit || store.hasPublicModel(input.model) || (identity.legacy && config.legacyModels.includes(input.model));
+    const explicit = identity.routingMode === 'fastest' ? store.hasSpeedModel(input.model) : store.hasModelRoutes(input.model);
+    const known = explicit || store.hasPublicModel(input.model) || store.hasSpeedModel(input.model) || (identity.legacy && config.legacyModels.includes(input.model));
     const status = 403;
     const { error } = modelRouteError(input.model, known, !known && upstreamModelOnly(input.model));
     log(status);
@@ -729,6 +752,7 @@ async function discoverAndStore(upstream) {
     finally { if (discoveryTasks.get(upstream.id)?.task === task) discoveryTasks.delete(upstream.id); }
   }
 function importModels(upstreamId, modelIds, { weight = 1, prefix = '' } = {}) {
+  store.addDiscoveredModels(upstreamId, modelIds.map((id) => ({ id })));
   let created = 0; let skipped = 0; const createdModels = [];
   for (const modelId of modelIds) {
     const publicModel = `${prefix}${modelId}`;
@@ -755,8 +779,8 @@ async function handleAdminApi(req, res, url) {
     if (path === '/settings/config' && req.method === 'GET') return json(res, 200, store.exportConfiguration());
     if (path === '/settings/config/import' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 2 * 1024 * 1024));
-      if (body.format !== 'relay-gateway-config' || body.version !== 1 || !Array.isArray(body.upstreams) || !Array.isArray(body.routes)) throw apiError(400, 'Expected a Relay gateway config file (format relay-gateway-config, version 1)', 'invalid_config_file');
-      if (body.upstreams.length > 500 || body.routes.length > 5000) throw apiError(400, 'Config file exceeds limits: 500 upstreams and 5000 routes', 'config_size_limit');
+      if (body.format !== 'relay-gateway-config' || body.version !== 1 || !Array.isArray(body.upstreams) || !Array.isArray(body.routes) || (body.speed_routes !== undefined && !Array.isArray(body.speed_routes))) throw apiError(400, 'Expected a Relay gateway config file (format relay-gateway-config, version 1)', 'invalid_config_file');
+      if (body.upstreams.length > 500 || body.routes.length > 5000 || (body.speed_routes?.length ?? 0) > 5000) throw apiError(400, 'Config file exceeds limits: 500 upstreams and 5000 routes', 'config_size_limit');
       const current = store.listUpstreams();
       const sourceToTarget = new Map();
       const importedUpstreams = [];
@@ -786,7 +810,12 @@ async function handleAdminApi(req, res, url) {
         const parsed = parseRouteInput({ ...item, upstream_id: sourceToTarget.get(item.upstream_id) });
         return { id: randomUUID(), ...parsed };
       });
-      const result = store.importConfiguration({ upstreams: importedUpstreams, routes: importedRoutes });
+      const importedSpeedRoutes = (body.speed_routes ?? []).map((item) => {
+        requireObject(item);
+        if (typeof item.upstream_id !== 'string' || !sourceToTarget.has(item.upstream_id)) throw apiError(400, 'Each speed route must refer to an upstream in the imported file', 'invalid_config_file');
+        return { id: randomUUID(), publicModel: validateModel(item.public_model, 'public_model'), upstreamId: sourceToTarget.get(item.upstream_id), upstreamModel: validateModel(item.upstream_model, 'upstream_model'), enabled: parseEnabled(item.enabled, true) };
+      });
+      const result = store.importConfiguration({ upstreams: importedUpstreams, routes: importedRoutes, speedRoutes: importedSpeedRoutes });
       return json(res, 200, { imported: true, ...result });
     }
     if (path === '/settings/admin-password' && req.method === 'PUT') {
@@ -862,6 +891,28 @@ async function handleAdminApi(req, res, url) {
       if (prefix && prefix.length > 40) throw apiError(400, 'prefix must be at most 40 characters', 'invalid_field');
       return json(res, 200, importModels(upstream.id, modelIds, { weight, prefix }));
     }
+    if (path === '/speed-routes' && req.method === 'GET') return json(res, 200, url.searchParams.has('page') || url.searchParams.has('page_size') || url.searchParams.has('q') ? store.listSpeedRouteGroups(pageOptions(url)) : { data: store.listSpeedRouteGroups() });
+    if (path === '/speed-routes' && req.method === 'POST') {
+      const body = requireObject(await readBody(req, 16384));
+      const publicModel = validateModel(body.public_model, 'public_model');
+      const upstreamId = validateName(body.upstream_id, 'upstream_id');
+      const upstreamModel = validateModel(body.upstream_model, 'upstream_model');
+      const upstream = store.getUpstream(upstreamId);
+      if (!upstream || !upstream.enabled) throw apiError(404, 'Enabled upstream not found', 'upstream_not_found');
+      if (!store.hasDiscoveredModel(upstreamId, upstreamModel)) throw apiError(400, 'Select an upstream model returned by discovery for this channel', 'speed_route_model_not_discovered');
+      if (store.hasSpeedRoute(publicModel, upstreamId, upstreamModel)) throw apiError(409, 'This channel/model member already exists in the public model group', 'speed_route_exists');
+      return json(res, 201, store.createSpeedRoute({ id: randomUUID(), publicModel, upstreamId, upstreamModel, enabled: parseEnabled(body.enabled) }));
+    }
+    const speedRoute = path.match(/^\/speed-routes\/([\w-]+)$/);
+    if (speedRoute && req.method === 'PATCH') {
+      const body = requireObject(await readBody(req, 4096));
+      if (!store.setSpeedRouteEnabled(speedRoute[1], parseEnabled(body.enabled))) throw apiError(404, 'Speed route not found', 'speed_route_not_found');
+      return json(res, 200, { enabled: body.enabled });
+    }
+    if (speedRoute && req.method === 'DELETE') {
+      if (!store.deleteSpeedRoute(speedRoute[1])) throw apiError(404, 'Speed route not found', 'speed_route_not_found');
+      return json(res, 200, { deleted: true });
+    }
     if (path === '/routes' && req.method === 'GET') return json(res, 200, url.searchParams.has('page') || url.searchParams.has('page_size') || url.searchParams.has('q') ? store.listRoutes(pageOptions(url)) : { data: store.listRoutes() });
     if (path === '/routes' && req.method === 'POST') { const data = parseRouteInput(await readBody(req, 65536)); if (!store.getUpstream(data.upstreamId)) throw apiError(404, 'Upstream not found', 'upstream_not_found'); return json(res, 201, store.createRoute({ id: randomUUID(), ...data })); }
     const route = path.match(/^\/routes\/([\w-]+)$/);
@@ -871,7 +922,8 @@ async function handleAdminApi(req, res, url) {
     if (path === '/keys' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536)); const name = validateName(body.name, 'name');
       const prefix = randomBytes(6).toString('hex'); const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token) }); return json(res, 201, { ...item, token });
+      const routingMode = parseRoutingMode(body.routing_mode);
+      const item = store.createApiKey({ id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), routingMode }); return json(res, 201, { ...item, token });
     }
     if (path === '/keys/bulk' && req.method === 'POST') {
       const body = requireObject(await readBody(req, 65536));
@@ -879,9 +931,10 @@ async function handleAdminApi(req, res, url) {
       const created = body.keys.map((entry) => {
         const item = requireObject(entry);
         const name = validateName(item.name, 'name');
+        const routingMode = parseRoutingMode(item.routing_mode);
         const prefix = randomBytes(6).toString('hex');
         const token = `gw_${prefix}.${randomBytes(32).toString('base64url')}`;
-        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), token };
+        return { id: randomUUID(), prefix, name, secretHash: hashApiKey(token), secretEnc: secretBox.encrypt(token), routingMode, token };
       });
       store.createApiKeys(created);
       const rows = new Map(store.listApiKeys().map((row) => [row.prefix, row]));
@@ -891,6 +944,13 @@ async function handleAdminApi(req, res, url) {
       const body = requireObject(await readBody(req, 65536));
       if (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 500 || body.ids.some((id) => typeof id !== 'string')) throw apiError(400, 'ids must contain 1–500 key IDs', 'invalid_ids');
       return json(res, 200, { deleted: store.deleteApiKeys([...new Set(body.ids)]) });
+    }
+    const keyMode = path.match(/^\/keys\/([\w-]+)\/routing-mode$/);
+    if (keyMode && req.method === 'PATCH') {
+      const body = requireObject(await readBody(req, 4096));
+      const routingMode = parseRoutingMode(body.routing_mode);
+      if (!store.updateApiKeyRoutingMode(keyMode[1], routingMode)) throw apiError(404, 'Active API key not found', 'api_key_not_found');
+      return json(res, 200, { routing_mode: routingMode });
     }
     const keyCopy = path.match(/^\/keys\/([\w-]+)\/copy$/);
     if (keyCopy && req.method === 'POST') {

@@ -9,6 +9,7 @@ process.umask(0o077);
 mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
 let pendingLogs = [];
 const pendingTouches = new Map();
+const pendingSpeedLatency = new Map();
 let flushTimer = null;
 const FLUSH_INTERVAL_MS = 250;
 function flushPending() {
@@ -17,9 +18,26 @@ function flushPending() {
     const rows = pendingLogs; pendingLogs = [];
     try {
       db.exec('BEGIN');
+      const routeLatency = db.prepare(`INSERT INTO route_latency(route_id, sample_count, ewma_ms, updated_at)
+        SELECT ?, 1, ?, ? WHERE ? = 1 AND EXISTS(SELECT 1 FROM model_routes WHERE id=?)
+        ON CONFLICT(route_id) DO UPDATE SET
+          sample_count=route_latency.sample_count+1,
+          ewma_ms=route_latency.ewma_ms*0.8+excluded.ewma_ms*0.2,
+          updated_at=excluded.updated_at`);
+      const speedLatency = db.prepare(`INSERT INTO speed_latency(route_id, sample_count, ewma_ms, updated_at)
+        SELECT ?, 1, ?, ? WHERE ? = 1 AND EXISTS(SELECT 1 FROM speed_routes WHERE id=?)
+        ON CONFLICT(route_id) DO UPDATE SET sample_count=speed_latency.sample_count+1,
+          ewma_ms=speed_latency.ewma_ms*0.8+excluded.ewma_ms*0.2, updated_at=excluded.updated_at`);
       const insert = db.prepare(`INSERT INTO request_logs(request_id, key_prefix, public_model, upstream_id, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const row of rows) insert.run(...row);
+      for (const row of rows) {
+        insert.run(...row.slice(0, 10));
+        const latency = row[10];
+        if (latency?.routeId) {
+          const statement = latency.routeKind === 'speed' ? speedLatency : routeLatency;
+          statement.run(latency.routeId, latency.durationMs, latency.createdAt, Number(latency.status >= 200 && latency.status < 300), latency.routeId);
+        }
+      }
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* no open transaction */ }
@@ -73,6 +91,29 @@ db.exec(`
     UNIQUE(public_model, upstream_id, upstream_model)
   );
   CREATE INDEX IF NOT EXISTS idx_model_routes_lookup ON model_routes(public_model, enabled);
+  CREATE TABLE IF NOT EXISTS speed_routes (
+    id TEXT PRIMARY KEY,
+    public_model TEXT NOT NULL,
+    upstream_id TEXT NOT NULL REFERENCES upstreams(id) ON DELETE CASCADE,
+    upstream_model TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(public_model, upstream_id, upstream_model)
+  );
+  CREATE INDEX IF NOT EXISTS idx_speed_routes_lookup ON speed_routes(public_model, enabled);
+  CREATE TABLE IF NOT EXISTS speed_latency (
+    route_id TEXT PRIMARY KEY REFERENCES speed_routes(id) ON DELETE CASCADE,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    ewma_ms REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS route_latency (
+    route_id TEXT PRIMARY KEY REFERENCES model_routes(id) ON DELETE CASCADE,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    ewma_ms REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
     prefix TEXT NOT NULL UNIQUE,
@@ -80,6 +121,7 @@ db.exec(`
     secret_hash TEXT NOT NULL,
     secret_enc TEXT,
     allowed_models TEXT,
+    routing_mode TEXT NOT NULL DEFAULT 'weighted' CHECK(routing_mode IN ('weighted', 'fastest')),
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
@@ -155,6 +197,7 @@ if (!upstreamColumns.includes('request_passthrough')) db.exec('ALTER TABLE upstr
 if (!upstreamColumns.includes('privacy_config')) db.exec('ALTER TABLE upstreams ADD COLUMN privacy_config TEXT');
 const apiKeyColumns = db.prepare('PRAGMA table_info(api_keys)').all().map((column) => column.name);
 if (!apiKeyColumns.includes('secret_enc')) db.exec('ALTER TABLE api_keys ADD COLUMN secret_enc TEXT');
+if (!apiKeyColumns.includes('routing_mode')) db.exec("ALTER TABLE api_keys ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'weighted' CHECK(routing_mode IN ('weighted', 'fastest'))");
 
 const safeUpstream = (row) => row ? ({
   id: row.id, name: row.name, base_url: row.base_url, protocol: row.protocol ?? 'responses',
@@ -169,6 +212,7 @@ const safeRoute = (row) => row ? ({
   id: row.id, public_model: row.public_model, upstream_id: row.upstream_id,
   upstream_name: row.upstream_name, protocol: row.protocol ?? 'responses', upstream_model: row.upstream_model,
   weight: row.weight, enabled: Boolean(row.enabled),
+  latency_ms: row.latency_ms === null || row.latency_ms === undefined ? null : Math.round(row.latency_ms), latency_samples: row.latency_samples ?? 0,
   upstream_enabled: Boolean(row.upstream_enabled),
   effective_enabled: Boolean(row.enabled && row.upstream_enabled),
   created_at: row.created_at, updated_at: row.updated_at
@@ -198,9 +242,11 @@ export const store = {
     }));
     const routes = db.prepare(`SELECT id, public_model, upstream_id, upstream_model, weight, enabled
       FROM model_routes ORDER BY public_model, upstream_id, upstream_model`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled) }));
-    return { format: 'relay-gateway-config', version: 1, exported_at: new Date().toISOString(), upstreams, routes };
+    const speed_routes = db.prepare(`SELECT id, public_model, upstream_id, upstream_model, enabled
+      FROM speed_routes ORDER BY public_model, upstream_id, upstream_model`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled) }));
+    return { format: 'relay-gateway-config', version: 1, exported_at: new Date().toISOString(), upstreams, routes, speed_routes };
   },
-  importConfiguration({ upstreams, routes }) {
+  importConfiguration({ upstreams, routes, speedRoutes = [] }) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const saveUpstream = db.prepare(`INSERT INTO upstreams(id, name, base_url, protocol, auto_route, fingerprint, extra_headers, request_passthrough, privacy_config, api_key_enc, enabled, created_at, updated_at)
@@ -224,8 +270,18 @@ export const store = {
         if (existing) updateRoute.run(route.weight, Number(route.enabled), Date.now(), existing.id);
         else { const now = Date.now(); insertRoute.run(route.id, route.publicModel, route.upstreamId, route.upstreamModel, route.weight, Number(route.enabled), now, now); }
       }
+      const findSpeedRoute = db.prepare('SELECT id FROM speed_routes WHERE public_model=? AND upstream_id=? AND upstream_model=?');
+      const insertSpeedRoute = db.prepare(`INSERT INTO speed_routes(id, public_model, upstream_id, upstream_model, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      const rememberImportedModel = db.prepare(`INSERT INTO discovered_models(upstream_id, model_id, display_name, created_at, discovered_at)
+        VALUES (?, ?, NULL, NULL, ?) ON CONFLICT(upstream_id, model_id) DO UPDATE SET discovered_at=excluded.discovered_at`);
+      for (const route of speedRoutes) {
+        const existing = findSpeedRoute.get(route.publicModel, route.upstreamId, route.upstreamModel);
+        if (existing) db.prepare('UPDATE speed_routes SET enabled=?, updated_at=? WHERE id=?').run(Number(route.enabled), Date.now(), existing.id);
+        else { const now = Date.now(); insertSpeedRoute.run(route.id, route.publicModel, route.upstreamId, route.upstreamModel, Number(route.enabled), now, now); }
+        rememberImportedModel.run(route.upstreamId, route.upstreamModel, Date.now());
+      }
       db.exec('COMMIT');
-      return { upstreams: upstreams.length, routes: routes.length };
+      return { upstreams: upstreams.length, routes: routes.length, speed_routes: speedRoutes.length };
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
       throw error;
@@ -246,16 +302,20 @@ export const store = {
       db.prepare('UPDATE upstreams SET name=?, base_url=?, protocol=?, auto_route=?, fingerprint=?, extra_headers=?, request_passthrough=?, privacy_config=?, enabled=?, updated_at=? WHERE id=?')
         .run(name, baseUrl, protocol, Number(autoRoute), fingerprint, extraHeaders ? JSON.stringify(extraHeaders) : null, requestPassthrough ? JSON.stringify(requestPassthrough) : null, privacyConfig ? JSON.stringify(privacyConfig) : null, Number(enabled), now, id);
     }
+    db.prepare('DELETE FROM route_latency WHERE route_id IN (SELECT id FROM model_routes WHERE upstream_id=?)').run(id);
+    for (const route of db.prepare('SELECT id FROM speed_routes WHERE upstream_id=?').all(id)) pendingSpeedLatency.delete(route.id);
+    db.prepare('DELETE FROM speed_latency WHERE route_id IN (SELECT id FROM speed_routes WHERE upstream_id=?)').run(id);
     return safeUpstream(this.getUpstream(id));
   },
   setUpstreamEnabled(id, enabled) {
     return db.prepare('UPDATE upstreams SET enabled=?, updated_at=? WHERE id=?').run(Number(enabled), Date.now(), id).changes > 0;
   },
   deleteUpstream(id) {
+    for (const route of db.prepare('SELECT id FROM speed_routes WHERE upstream_id=?').all(id)) pendingSpeedLatency.delete(route.id);
     return db.prepare('DELETE FROM upstreams WHERE id = ?').run(id).changes > 0;
   },
   listRoutes(options = null) {
-    const base = `SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id`;
+    const base = `SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled, l.ewma_ms AS latency_ms, COALESCE(l.sample_count, 0) AS latency_samples FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id LEFT JOIN route_latency l ON l.route_id=r.id`;
     if (!options) return db.prepare(`${base} ORDER BY r.public_model, r.created_at, r.id`).all().map(safeRoute);
     const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
     const where = options.query ? " WHERE r.public_model LIKE ? ESCAPE '!' OR u.name LIKE ? ESCAPE '!' OR r.upstream_model LIKE ? ESCAPE '!'" : '';
@@ -266,13 +326,14 @@ export const store = {
   },
   getRoute(id) {
     const row = db.prepare(`SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.enabled AS upstream_enabled
-      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.id=?`).get(id);
+      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id LEFT JOIN route_latency l ON l.route_id=r.id WHERE r.id=?`).get(id);
     return safeRoute(row);
   },
   getRoutesForModel(publicModel) {
     return db.prepare(`SELECT r.*, u.name AS upstream_name, u.protocol AS protocol, u.fingerprint AS fingerprint, u.extra_headers AS extra_headers, u.request_passthrough AS request_passthrough,
-      u.base_url AS upstream_base_url, u.api_key_enc AS upstream_api_key_enc, u.enabled AS upstream_enabled, u.privacy_config AS privacy_config
-      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+      u.base_url AS upstream_base_url, u.api_key_enc AS upstream_api_key_enc, u.enabled AS upstream_enabled, u.privacy_config AS privacy_config,
+      l.sample_count AS latency_samples, l.ewma_ms AS latency_ms
+      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id LEFT JOIN route_latency l ON l.route_id=r.id
       WHERE r.public_model=? AND r.enabled=1 AND u.enabled=1 ORDER BY r.id`).all(publicModel);
   },
   hasModelRoutes(publicModel) {
@@ -283,6 +344,15 @@ export const store = {
   },
   hasUpstreamModelRoute(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE upstream_model=? LIMIT 1').get(modelId));
+  },
+  addDiscoveredModels(upstreamId, models) {
+    const now = Date.now();
+    const insert = db.prepare(`INSERT INTO discovered_models(upstream_id, model_id, display_name, created_at, discovered_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(upstream_id, model_id) DO UPDATE SET
+        display_name=COALESCE(excluded.display_name, discovered_models.display_name),
+        created_at=COALESCE(excluded.created_at, discovered_models.created_at), discovered_at=excluded.discovered_at`);
+    for (const model of models) insert.run(upstreamId, model.id, model.display_name ?? null, model.created_at ?? null, now);
+    return models.length;
   },
   replaceDiscoveredModels(upstreamId, models) {
     const now = Date.now();
@@ -307,8 +377,68 @@ export const store = {
       FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
       ORDER BY d.upstream_id, d.model_id`).all();
   },
-  hasDiscoveredModel(modelId) {
-    return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));
+  hasDiscoveredModel(upstreamId, modelId) {
+    return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE upstream_id=? AND model_id=? LIMIT 1').get(upstreamId, modelId));
+  },
+  listSpeedRoutes(options = null) {
+    const base = `SELECT r.*, u.name AS upstream_name, u.protocol, u.enabled AS upstream_enabled,
+      l.ewma_ms AS latency_ms, COALESCE(l.sample_count, 0) AS latency_samples
+      FROM speed_routes r JOIN upstreams u ON u.id=r.upstream_id LEFT JOIN speed_latency l ON l.route_id=r.id`;
+    const decorate = (rows) => rows.map((row) => {
+      const current = pendingSpeedLatency.get(row.id);
+      const samples = current?.sampleCount ?? row.latency_samples;
+      const latency = current?.ewmaMs ?? row.latency_ms;
+      return { ...row, latency_samples: samples, enabled: Boolean(row.enabled), upstream_enabled: Boolean(row.upstream_enabled), effective_enabled: Boolean(row.enabled && row.upstream_enabled), latency_ms: latency == null ? null : Math.round(latency) };
+    });
+    if (!options) return decorate(db.prepare(`${base} ORDER BY r.public_model, u.name, r.upstream_model`).all());
+    const rows = decorate(db.prepare(`${base} ORDER BY r.public_model, u.name, r.upstream_model`).all());
+    const filtered = options.query ? rows.filter((row) => `${row.public_model} ${row.upstream_name} ${row.upstream_model}`.toLowerCase().includes(options.query.toLowerCase())) : rows;
+    return { data: filtered.slice((options.page - 1) * options.pageSize, options.page * options.pageSize), total: filtered.length, page: options.page, page_size: options.pageSize };
+  },
+  listSpeedRouteGroups(options = null) {
+    const all = this.listSpeedRoutes();
+    const groups = new Map();
+    for (const route of all) {
+      let group = groups.get(route.public_model);
+      if (!group) { group = { public_model: route.public_model, members: [] }; groups.set(route.public_model, group); }
+      group.members.push(route);
+    }
+    let rows = [...groups.values()].map((group) => ({ ...group, total_members: group.members.length, enabled_members: group.members.filter((member) => member.effective_enabled).length }));
+    if (options?.query) {
+      const query = options.query.toLowerCase();
+      rows = rows.filter((group) => group.public_model.toLowerCase().includes(query) || group.members.some((member) => `${member.upstream_name} ${member.upstream_model}`.toLowerCase().includes(query)));
+    }
+    rows.sort((a, b) => a.public_model.localeCompare(b.public_model));
+    if (!options) return rows;
+    return { data: rows.slice((options.page - 1) * options.pageSize, options.page * options.pageSize), total: rows.length, page: options.page, page_size: options.pageSize };
+  },
+  getSpeedRoutesForModel(publicModel) {
+    return db.prepare(`SELECT r.*, u.name AS upstream_name, u.protocol, u.fingerprint, u.extra_headers, u.request_passthrough,
+      u.base_url AS upstream_base_url, u.api_key_enc AS upstream_api_key_enc, u.enabled AS upstream_enabled, u.privacy_config,
+      l.sample_count AS latency_samples, l.ewma_ms AS latency_ms
+      FROM speed_routes r JOIN upstreams u ON u.id=r.upstream_id LEFT JOIN speed_latency l ON l.route_id=r.id
+      WHERE r.public_model=? AND r.enabled=1 AND u.enabled=1 ORDER BY r.id`).all(publicModel).map((row) => {
+        const current = pendingSpeedLatency.get(row.id);
+        return current ? { ...row, latency_samples: current.sampleCount, latency_ms: current.ewmaMs } : row;
+      });
+  },
+  hasSpeedModel(publicModel) { return Boolean(db.prepare('SELECT 1 FROM speed_routes WHERE public_model=? LIMIT 1').get(publicModel)); },
+  listSpeedPublicModels() {
+    return db.prepare(`SELECT r.public_model AS id FROM speed_routes r JOIN upstreams u ON u.id=r.upstream_id
+      WHERE r.enabled=1 AND u.enabled=1 GROUP BY r.public_model HAVING COUNT(DISTINCT r.upstream_id) >= 2 ORDER BY id`).all().map((row) => row.id);
+  },
+  hasSpeedRoute(publicModel, upstreamId, upstreamModel) {
+    return Boolean(db.prepare('SELECT 1 FROM speed_routes WHERE public_model=? AND upstream_id=? AND upstream_model=? LIMIT 1').get(publicModel, upstreamId, upstreamModel));
+  },
+  createSpeedRoute({ id, publicModel, upstreamId, upstreamModel, enabled = true }) {
+    const now = Date.now();
+    db.prepare('INSERT INTO speed_routes(id, public_model, upstream_id, upstream_model, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, publicModel, upstreamId, upstreamModel, Number(enabled), now, now);
+    return this.listSpeedRoutes().find((route) => route.id === id);
+  },
+  deleteSpeedRoute(id) { pendingSpeedLatency.delete(id); return db.prepare('DELETE FROM speed_routes WHERE id=?').run(id).changes > 0; },
+  setSpeedRouteEnabled(id, enabled) { return db.prepare('UPDATE speed_routes SET enabled=?, updated_at=? WHERE id=?').run(Number(enabled), Date.now(), id).changes > 0; },
+  updateApiKeyRoutingMode(id, routingMode) {
+    return db.prepare('UPDATE api_keys SET routing_mode=? WHERE id=? AND enabled=1').run(routingMode, id).changes > 0;
   },
   createRoute({ id, publicModel, upstreamId, upstreamModel, weight, enabled }) {
     const now = Date.now();
@@ -317,8 +447,13 @@ export const store = {
     return this.getRoute(id);
   },
   updateRoute(id, { publicModel, upstreamId, upstreamModel, weight, enabled }) {
-    db.prepare(`UPDATE model_routes SET public_model=?, upstream_id=?, upstream_model=?, weight=?, enabled=?, updated_at=? WHERE id=?`)
-      .run(publicModel, upstreamId, upstreamModel, weight, Number(enabled), Date.now(), id);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`UPDATE model_routes SET public_model=?, upstream_id=?, upstream_model=?, weight=?, enabled=?, updated_at=? WHERE id=?`)
+        .run(publicModel, upstreamId, upstreamModel, weight, Number(enabled), Date.now(), id);
+      db.prepare('DELETE FROM route_latency WHERE route_id=?').run(id);
+      db.exec('COMMIT');
+    } catch (error) { try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ } throw error; }
     return this.getRoute(id);
   },
   deleteRoute(id) {
@@ -341,11 +476,9 @@ export const store = {
     db.prepare(`INSERT INTO app_settings(setting_key, setting_value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`).run(key, value, Date.now());
   },
-  listPublicModels() {
-    // Only explicitly configured aliases are advertised; discovered upstream model IDs stay internal.
-    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
-      WHERE r.enabled=1 AND u.enabled=1
-      ORDER BY id`).all().map((row) => row.id);
+  listPublicModels(routingMode = 'weighted') {
+    if (routingMode === 'fastest') return this.listSpeedPublicModels();
+    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1 ORDER BY id`).all().map((row) => row.id);
   },
   hasPublicModel(modelId) {
     return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
@@ -354,18 +487,18 @@ export const store = {
   isDiscoveredAnywhere(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));
   },
-  createApiKey({ id, prefix, name, secretHash, secretEnc = null }) {
-    db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, NULL, 1, ?)`).run(id, prefix, name, secretHash, secretEnc, Date.now());
+  createApiKey({ id, prefix, name, secretHash, secretEnc = null, routingMode = 'weighted' }) {
+    db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, routing_mode, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, NULL, ?, 1, ?)`).run(id, prefix, name, secretHash, secretEnc, routingMode, Date.now());
     return this.listApiKeys().find((row) => row.prefix === prefix);
   },
   createApiKeys(items) {
-    const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, NULL, 1, ?)`);
+    const insert = db.prepare(`INSERT INTO api_keys(id, prefix, name, secret_hash, secret_enc, allowed_models, routing_mode, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, NULL, ?, 1, ?)`);
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
-      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.secretEnc, now);
+      for (const item of items) insert.run(item.id, item.prefix, item.name, item.secretHash, item.secretEnc, item.routingMode ?? 'weighted', now);
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
@@ -379,8 +512,8 @@ export const store = {
     return db.prepare('SELECT * FROM api_keys WHERE id=?').get(id) ?? null;
   },
   listApiKeys(options = null) {
-    const base = 'SELECT id, prefix, name, secret_enc, enabled, created_at, last_used_at FROM api_keys WHERE enabled=1';
-    const decorate = (rows) => rows.map((row) => ({ id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc), allowed_models: null, enabled: true, created_at: row.created_at, last_used_at: row.last_used_at }));
+    const base = 'SELECT id, prefix, name, secret_enc, routing_mode, enabled, created_at, last_used_at FROM api_keys WHERE enabled=1';
+    const decorate = (rows) => rows.map((row) => ({ id: row.id, prefix: row.prefix, name: row.name, has_secret: Boolean(row.secret_enc), allowed_models: null, routing_mode: row.routing_mode ?? 'weighted', enabled: true, created_at: row.created_at, last_used_at: row.last_used_at }));
     if (!options) return decorate(db.prepare(`${base} ORDER BY created_at DESC, id`).all());
     const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
     const where = options.query ? " AND (name LIKE ? ESCAPE '!' OR prefix LIKE ? ESCAPE '!')" : '';
@@ -405,11 +538,19 @@ export const store = {
     pendingTouches.set(id, Date.now());
     scheduleFlush();
   },
-  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, inputTokens = 0, outputTokens = 0 }) {
+  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, routeId, routeKind = 'direct', status, durationMs, inputTokens = 0, outputTokens = 0 }) {
     if (typeof requestId !== 'string') return;
     const text = (value) => typeof value === 'string' ? value : null;
     const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), count(status), count(durationMs), count(inputTokens), count(outputTokens), Date.now()]);
+    const cleanStatus = count(status), cleanDuration = count(durationMs), createdAt = Date.now();
+    const latency = { routeId: text(routeId), routeKind: routeKind === 'speed' ? 'speed' : 'direct', status: cleanStatus, durationMs: cleanDuration, createdAt };
+    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), cleanStatus, cleanDuration, count(inputTokens), count(outputTokens), createdAt, latency]);
+    if (latency.routeKind === 'speed' && latency.routeId && cleanStatus >= 200 && cleanStatus < 300) {
+      const prior = pendingSpeedLatency.get(latency.routeId) ?? db.prepare('SELECT sample_count, ewma_ms FROM speed_latency WHERE route_id=?').get(latency.routeId);
+      pendingSpeedLatency.set(latency.routeId, prior
+        ? { sampleCount: prior.sampleCount + 1, ewmaMs: prior.ewmaMs * 0.8 + cleanDuration * 0.2 }
+        : { sampleCount: 1, ewmaMs: cleanDuration });
+    }
     scheduleFlush();
   },
   flushPending() { flushPending(); },
@@ -454,8 +595,12 @@ export const store = {
     const counts = db.prepare(`SELECT
       (SELECT COUNT(*) FROM upstreams) AS upstreams_total,
       (SELECT COUNT(*) FROM upstreams WHERE enabled=1) AS upstreams_enabled,
-      (SELECT COUNT(DISTINCT public_model) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS models_total,
-      (SELECT COUNT(*) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS routes_enabled,
+      (SELECT COUNT(DISTINCT public_model) FROM (
+        SELECT r.public_model FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1
+        UNION SELECT r.public_model FROM speed_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1
+      )) AS models_total,
+      (SELECT COUNT(*) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) +
+      (SELECT COUNT(*) FROM speed_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS routes_enabled,
       (SELECT COUNT(*) FROM api_keys WHERE enabled=1) AS keys_enabled`).get();
     const aggregates = db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour,
       upstream_name, public_model,
@@ -497,9 +642,9 @@ export const store = {
     const recent = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms,
       input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all();
     const upstreamsPreview = db.prepare(`SELECT u.id, u.name, u.base_url, u.enabled,
-      COUNT(CASE WHEN r.enabled=1 AND u.enabled=1 THEN 1 END) AS effective_routes
-      FROM upstreams u LEFT JOIN model_routes r ON r.upstream_id=u.id
-      GROUP BY u.id ORDER BY u.created_at DESC, u.id LIMIT 5`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled), effective_routes: Number(row.effective_routes) }));
+      (SELECT COUNT(*) FROM model_routes r WHERE r.upstream_id=u.id AND r.enabled=1) +
+      (SELECT COUNT(*) FROM speed_routes s WHERE s.upstream_id=u.id AND s.enabled=1) AS effective_routes
+      FROM upstreams u GROUP BY u.id ORDER BY u.created_at DESC, u.id LIMIT 5`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled), effective_routes: Number(row.effective_routes) }));
     return { ...counts, upstreams_preview: upstreamsPreview, requests_24h: requests24h, input_tokens_24h: inputTokens24h, output_tokens_24h: outputTokens24h,
       average_ms: requests24h ? Math.round(durationTotal / requests24h) : 0, hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
   }

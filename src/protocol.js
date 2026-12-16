@@ -1,6 +1,13 @@
 export class UnsupportedFeatureError extends Error {
   constructor(feature) { super(`Unsupported feature: ${feature}`); this.name = 'UnsupportedFeatureError'; this.feature = feature; }
 }
+export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+export function assertReasoningEffort(value, field = 'reasoning_effort') {
+  if (value !== undefined && !REASONING_EFFORTS.includes(value)) {
+    throw new UnsupportedFeatureError(`${field} does not support '${String(value)}'; expected ${REASONING_EFFORTS.join(', ')}`);
+  }
+  return value;
+}
 function mapContent(content, role) {
   if (typeof content === 'string' || content == null) return content ?? '';
   if (!Array.isArray(content)) throw new UnsupportedFeatureError('message content format');
@@ -64,6 +71,8 @@ export function chatRequestToResponses(body) {
   for (const key of ['temperature', 'top_p', 'user', 'metadata', 'service_tier', 'prompt_cache_key']) if (body[key] !== undefined) request[key] = body[key];
   if (body.max_completion_tokens !== undefined) request.max_output_tokens = body.max_completion_tokens;
   else if (body.max_tokens !== undefined) request.max_output_tokens = body.max_tokens;
+  const reasoningEffort = body.reasoning_effort ?? (typeof body.reasoning === 'object' && body.reasoning ? body.reasoning.effort : undefined);
+  assertReasoningEffort(reasoningEffort, 'reasoning.effort');
   const wantsReasoning = body.reasoning_effort !== undefined || (typeof body.reasoning === 'object' && body.reasoning !== null && !Array.isArray(body.reasoning));
   if (body.reasoning_effort !== undefined) request.reasoning = { ...(typeof body.reasoning === 'object' && body.reasoning ? body.reasoning : {}), effort: body.reasoning_effort };
   else if (typeof body.reasoning === 'object' && body.reasoning !== null && !Array.isArray(body.reasoning)) request.reasoning = { ...body.reasoning };
@@ -173,9 +182,9 @@ export function chatRequestToAnthropic(body) {
   if (!Number.isInteger(maxTokens) || maxTokens < 1) throw new UnsupportedFeatureError('max_tokens must be a positive integer');
   let budget = null;
   const reasoningEffort = body.reasoning_effort ?? (typeof body.reasoning === 'object' && body.reasoning ? body.reasoning.effort : undefined);
+  assertReasoningEffort(reasoningEffort, 'Anthropic output_config.effort');
   if (typeof body.thinking === 'object' && body.thinking !== null) budget = Number.isInteger(body.thinking.budget_tokens) ? body.thinking.budget_tokens : null;
   else if (typeof body.thinking === 'string' && body.thinking === 'enabled') budget = 4096;
-  if (reasoningEffort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)) throw new UnsupportedFeatureError(`Anthropic output_config.effort does not support '${reasoningEffort}'`);
   if (!budget && reasoningEffort === 'low') budget = 1024;
   else if (!budget && reasoningEffort === 'medium') budget = 4096;
   else if (!budget && reasoningEffort === 'high') budget = 8192;

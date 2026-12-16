@@ -1,4 +1,4 @@
-import { chatRequestToResponses, chatRequestToAnthropic, UnsupportedFeatureError } from './protocol.js';
+import { chatRequestToResponses, chatRequestToAnthropic, UnsupportedFeatureError, assertReasoningEffort } from './protocol.js';
 import { anthropicRequestToChat, responsesRequestToChat } from './translate.js';
 
 // Preserve native schemas; cross-protocol options must match the destination.
@@ -12,6 +12,12 @@ export function adaptRequest(route, input, source = 'openai') {
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.model !== 'string') throw new UnsupportedFeatureError('model and object body are required');
   const target = route.protocol ?? 'responses';
   if (input.stream !== undefined && typeof input.stream !== 'boolean') throw new UnsupportedFeatureError('stream must be a boolean');
+  if (target !== 'raw' && source !== target) {
+    const effort = source === 'anthropic' ? input.output_config?.effort
+      : source === 'responses' ? input.reasoning?.effort
+        : input.reasoning_effort ?? input.reasoning?.effort;
+    assertReasoningEffort(effort, source === 'anthropic' ? 'output_config.effort' : source === 'responses' ? 'reasoning.effort' : 'reasoning_effort');
+  }
   if (target === 'raw' || source === target) {
     if (target === 'openai' && !Array.isArray(input.messages)) throw new UnsupportedFeatureError('messages[] is required');
     if (target === 'anthropic' && (!Array.isArray(input.messages) || !Number.isInteger(input.max_tokens) || input.max_tokens < 1)) throw new UnsupportedFeatureError('messages[] and positive max_tokens are required');
