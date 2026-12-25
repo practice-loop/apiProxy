@@ -238,14 +238,18 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 src/                 网关、协议转换、路由与存储
 public/admin/        管理控制台
 scripts/             容器入口与健康检查
-test/                回归用例
+test/                自动化回归与测试证书
 docs/                部署说明
 .railway/            Railway IaC 配置及工具依赖清单
+packaging/           APK / EXE 宿主与构建配置（后续添加）
+release/             APK / EXE 构建产物（Git 忽略）
 .github/workflows/   持续集成
 Dockerfile           容器构建入口
 compose.yaml         本地 Docker Compose 部署
 .env.example         环境变量示例
 ```
+
+APK / EXE 文件归档边界见 [`docs/packaging-layout.md`](docs/packaging-layout.md)。平台工程复用根目录 `src/` 与 `public/`，SQLite 数据、主密钥和 `.env` 保持在应用外部可写数据区；打包产物写入 `release/` 且不提交 Git。
 
 `.env` 与 `data/` 是本地配置和运行数据，不纳入源码包；`.railway/node_modules/` 按需通过 `npm ci --prefix .railway` 安装。`dist/` 存放生成的模板压缩包。
 

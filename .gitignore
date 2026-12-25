@@ -11,3 +11,7 @@ data/
 coverage/
 dist/
 .railway/*.local.*
+release/
+packaging/android/.gradle/
+packaging/android/**/build/
+packaging/android/local.properties
