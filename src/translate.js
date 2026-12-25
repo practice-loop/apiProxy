@@ -1,6 +1,6 @@
 // Protocol translation for inbound OpenAI Chat, OpenAI Responses and Anthropic Messages.
 // Chat Completions is the internal pivot format.
-import { UnsupportedFeatureError } from './protocol.js';
+import { effortForBudget, UnsupportedFeatureError } from './protocol.js';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -100,12 +100,10 @@ export function anthropicRequestToChat(body) {
   if (body.temperature !== undefined) chat.temperature = body.temperature;
   if (body.top_p !== undefined) chat.top_p = body.top_p;
   if (body.stop_sequences !== undefined) chat.stop = body.stop_sequences;
-  if (body.thinking && typeof body.thinking === 'object') {
-    const budget = Number.isInteger(body.thinking.budget_tokens) ? body.thinking.budget_tokens : null;
-    if (budget) chat.reasoning_effort = budget >= 16384 ? 'high' : budget >= 4096 ? 'medium' : 'low';
-    chat.thinking = body.thinking;
-  }
-  if (body.output_config?.effort !== undefined) chat.reasoning_effort = body.output_config.effort;
+  // Chat accepts reasoning_effort, not Anthropic's thinking configuration.
+  if (body.thinking?.type === 'disabled') chat.reasoning_effort = 'none';
+  else if (body.output_config?.effort !== undefined) chat.reasoning_effort = body.output_config.effort;
+  else if (body.thinking?.budget_tokens !== undefined) chat.reasoning_effort = effortForBudget(body.thinking.budget_tokens);
   if (body.stream !== undefined) chat.stream = body.stream;
   if (body.metadata?.user_id) chat.user = body.metadata.user_id;
   if (Array.isArray(body.tools) && body.tools.length) {
@@ -188,7 +186,6 @@ export function responsesRequestToChat(body) {
   for (const key of ['temperature', 'top_p', 'user', 'parallel_tool_calls']) if (body[key] !== undefined) chat[key] = body[key];
   if (body.stream !== undefined) chat.stream = Boolean(body.stream);
   if (body.reasoning?.effort !== undefined) chat.reasoning_effort = body.reasoning.effort;
-  if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) chat.reasoning = { ...body.reasoning };
   if (Array.isArray(body.tools) && body.tools.length) {
     chat.tools = body.tools.map((tool) => {
       if (tool?.type !== 'function' || typeof tool.name !== 'string' || !tool.name) throw new UnsupportedFeatureError('tool format');

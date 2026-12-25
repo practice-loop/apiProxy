@@ -69,10 +69,21 @@ test('extra headers override profile values but cannot rewrite transport headers
 test('every advertised profile builds a usable header set', () => {
   for (const name of PROFILE_NAMES) {
     const { headers } = buildUpstreamHeaders({ fingerprint: name, protocol: 'responses', apiKey: 'k' });
-    assert.equal(typeof headers['user-agent'], 'string', name);
+    if (name === 'node') assert.equal(headers['user-agent'], undefined);
+    else assert.equal(typeof headers['user-agent'], 'string', name);
     assert.equal(headers.authorization, 'Bearer k', name);
     assert.ok(PROFILES[name].label, name);
   }
+});
+
+test('node profile leaves User-Agent unset unless an explicit channel header is configured', () => {
+  const options = { fingerprint: 'node', protocol: 'openai', apiKey: 'k', inbound: { 'user-agent': 'inbound-agent' } };
+  const { headers, tls, h2 } = buildUpstreamHeaders(options);
+  assert.equal(headers['user-agent'], undefined);
+  assert.equal(headers.originator, undefined);
+  assert.equal(tls, undefined);
+  assert.equal(h2, undefined);
+  assert.equal(buildUpstreamHeaders({ ...options, extraHeaders: { 'User-Agent': 'local-relay/1.0' } }).headers['user-agent'], 'local-relay/1.0');
 });
 
 test('unknown fingerprint falls back to auto', () => {

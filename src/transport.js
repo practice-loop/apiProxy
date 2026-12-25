@@ -106,13 +106,13 @@ function dropsession(pool, entry) {
   if (index !== -1) pool.splice(index, 1);
 }
 
-async function createSession(url, { tls, h2, signal }, pool) {
-  signal?.throwIfAborted();
+function createSession(url, { tls, h2 }, pool) {
   const connectOptions = { ...(tls ?? {}) };
   if (h2) connectOptions.settings = h2;
   if (!connectOptions.ALPNProtocols) connectOptions.ALPNProtocols = ['h2', 'http/1.1'];
   const client = http2.connect(url.origin, connectOptions);
   const entry = { client, active: 0, lastUsed: Date.now(), closed: false, ready: false, dedicated: !pool, pending: new Set() };
+  entry.controller = new AbortController();
   if (pool) pool.push(entry);
   client.on('error', () => {});
   client.setMaxListeners(0);
@@ -134,17 +134,28 @@ async function createSession(url, { tls, h2, signal }, pool) {
     const gone = new Error('Upstream closed the HTTP/2 connection (GOAWAY)');
     for (const fail of [...entry.pending]) fail(gone);
   });
+  entry.connecting = connectSession(entry, pool);
+  return entry;
+}
+
+async function connectSession(entry, pool) {
+  const { client, controller: { signal } } = entry;
   try {
     await new Promise((resolve, reject) => {
       let detach = () => {};
       const finish = (error) => {
         client.off('connect', onConnect);
+        client.off('remoteSettings', onSettings);
         client.off('error', finish);
         client.off('close', onClose);
         detach();
         if (error) reject(error); else resolve();
       };
-      const onConnect = () => finish();
+      const onSettings = () => finish();
+      const onConnect = () => {
+        if (client.alpnProtocol !== 'h2') return finish(new H2Unavailable());
+        client.once('remoteSettings', onSettings);
+      };
       const onClose = () => finish(new Error('Upstream HTTP/2 session closed during connect'));
       const onAbort = () => {
         const reason = signal.reason ?? new Error('Upstream HTTP/2 connection was cancelled');
@@ -164,27 +175,44 @@ async function createSession(url, { tls, h2, signal }, pool) {
     throw error;
   }
   if (entry.closed) throw new Error('Upstream HTTP/2 session closed during connect');
-  if (client.alpnProtocol && client.alpnProtocol !== 'h2') {
-    entry.closed = true;
-    dropsession(pool, entry);
-    client.close();
-    throw new H2Unavailable();
-  }
   entry.ready = true;
   return entry;
 }
 
+function streamLimit(entry) {
+  return entry.ready ? Math.min(MAX_STREAMS_PER_SESSION, entry.client.remoteSettings.maxConcurrentStreams) : MAX_STREAMS_PER_SESSION;
+}
+
 async function acquireSession(url, options, pool) {
-  if (H2_POOL_DISABLED) return createSession(url, options, null);
+  const { signal } = options;
+  signal?.throwIfAborted();
   let best = null;
-  for (const entry of pool) {
-    if (entry.closed || !entry.ready) continue;
-    if (entry.active >= MAX_STREAMS_PER_SESSION) continue;
-    if (!best || entry.active < best.active) best = entry;
+  if (!H2_POOL_DISABLED) {
+    for (const entry of pool) {
+      if (entry.closed || entry.client.closed || entry.client.destroyed || entry.active >= streamLimit(entry)) continue;
+      if (!best || (entry.ready && !best.ready) || (entry.ready === best.ready && entry.active < best.active)) best = entry;
+    }
+    if (!best && pool.length >= MAX_H2_SESSIONS_PER_ORIGIN) return null;
   }
-  if (best) return best;
-  if (pool.length >= MAX_H2_SESSIONS_PER_ORIGIN) return null;
-  return createSession(url, options, pool);
+  best ??= createSession(url, options, H2_POOL_DISABLED ? null : pool);
+  // Reserve before yielding. Each caller owns one slot, not the shared TLS handshake.
+  best.active++;
+  if (best.ready) return best;
+  let detach = () => {};
+  try {
+    if (!signal) return await best.connecting;
+    return await new Promise((resolve, reject) => {
+      detach = abortOnce(signal, () => reject(signal.reason));
+      best.connecting.then(resolve, reject);
+    });
+  } catch (error) {
+    best.active--;
+    if (!best.active && !best.closed) {
+      if (!best.ready) best.controller.abort(error);
+      else if (best.dedicated) best.client.close();
+    }
+    throw error;
+  } finally { detach(); }
 }
 
 const idleSweeper = setInterval(() => {
@@ -211,8 +239,16 @@ async function http2Request(url, options) {
   // Saturated pool: borrow a fresh HTTP/1.1 connection instead of failing the request.
   if (!session) return http1Request(url, options);
   if (signal?.aborted) {
+    session.active--;
     if (session.dedicated) session.client.destroy();
     signal.throwIfAborted();
+  }
+  // Peer settings can lower the available capacity while a cold batch waits.
+  // No HTTP request has been sent for an excess reservation yet.
+  if (session.active > streamLimit(session)) {
+    session.active--;
+    if (session.dedicated) session.client.close();
+    return http1Request(url, options);
   }
   const client = session.client;
   const requestHeaders = {
@@ -226,13 +262,13 @@ async function http2Request(url, options) {
   try {
     req = client.request(requestHeaders);
   } catch (error) {
+    session.active--;
     session.closed = true;
     const index = pool.indexOf(session);
     if (index !== -1) pool.splice(index, 1);
     try { client.close(); } catch { /* ignore */ }
     throw error;
   }
-  session.active += 1;
   session.lastUsed = Date.now();
 
   let settled = false;

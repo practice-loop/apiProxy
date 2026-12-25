@@ -1,45 +1,54 @@
 // Incremental SSE framing with a strict per-frame byte ceiling.
 export const MAX_SSE_FRAME_BYTES = 1024 * 1024;
-const FRAME_SEPARATOR = /\r\n(?:\r\n|\n|\r(?!\n))|(?:\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)/;
 
 export async function* readSseFrameBatches(body, maxBytes = MAX_SSE_FRAME_BYTES) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new TypeError('maxBytes must be a positive integer');
   const decoder = new TextDecoder();
+  const newline = /[\r\n]/g;
   let pending = '';
-  let firstFrame = true;
-  const emit = (frame) => {
-    let output = frame;
-    if (firstFrame) output = output.replace(/^\uFEFF/, '');
-    firstFrame = false;
-    return output;
+  let bytes = 0;
+  let breakText = '';
+  let afterCr = false;
+  const append = (text) => {
+    bytes += Buffer.byteLength(text);
+    if (bytes > maxBytes) throw new Error(`Upstream SSE frame exceeded ${maxBytes} bytes`);
+    pending += text;
   };
-  const checkSize = (frame) => {
-    if (frame.length > maxBytes || (frame.length > Math.floor(maxBytes / 3) && Buffer.byteLength(frame) > maxBytes)) {
-      throw new Error(`Upstream SSE frame exceeded ${maxBytes} bytes`);
-    }
-  };
+  // Scan only fresh text. Hold a single line ending until it becomes either
+  // part of the frame or the first half of its delimiter. CR alone ends a line.
   for await (const value of body ?? []) {
-    const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-    pending += decoder.decode(chunk, { stream: true });
-    const trailingCr = pending.endsWith('\r');
-    const scan = trailingCr ? pending.slice(0, -1) : pending;
-    const frames = scan.split(FRAME_SEPARATOR);
-    pending = frames.pop() + (trailingCr ? '\r' : '');
-    if (frames.length) {
-      for (const frame of frames) checkSize(frame);
-      yield frames.map(emit);
+    const text = decoder.decode(value, { stream: true });
+    if (!text) continue;
+    const frames = [];
+    let start = 0;
+    newline.lastIndex = 0;
+    for (let match; (match = newline.exec(text));) {
+      const pos = match.index;
+      if (pos > start) {
+        append(breakText + text.slice(start, pos));
+        breakText = '';
+        afterCr = false;
+      }
+      const ch = match[0];
+      if (afterCr && ch === '\n') {
+        if (breakText) breakText = '\r\n';
+      } else if (breakText) {
+        frames.push(pending);
+        pending = ''; bytes = 0; breakText = '';
+      } else {
+        breakText = ch;
+      }
+      afterCr = ch === '\r';
+      start = pos + 1;
     }
-    checkSize(pending);
+    if (start < text.length) {
+      append(breakText + text.slice(start));
+      breakText = ''; afterCr = false;
+    }
+    if (frames.length) yield frames;
   }
-  pending += decoder.decode();
-  const frames = pending.split(FRAME_SEPARATOR);
-  pending = frames.pop();
-  if (frames.length) {
-    for (const frame of frames) checkSize(frame);
-    yield frames.map(emit);
-  }
-  checkSize(pending);
-  if (pending.length) yield [emit(pending)];
+  append(breakText + decoder.decode());
+  if (pending) yield [pending];
 }
 
 export async function* readSseFrames(body, maxBytes = MAX_SSE_FRAME_BYTES) {
@@ -74,16 +83,46 @@ export function sseTerminal(protocol, { type, payload, data }) {
   return false;
 }
 
-export async function* readProtocolSseBatches(body, protocol) {
+// Count the first meaningful upstream event, not headers, role, usage or thinking.
+function hasOutput(protocol, { type, payload }) {
+  if (!payload) return false;
+  if (protocol === 'openai') return Array.isArray(payload.choices) && payload.choices.some(choice => {
+    const delta = choice?.delta;
+    return delta?.content || delta?.refusal || (Array.isArray(delta?.tool_calls) && delta.tool_calls.some(call => call?.function?.name || call?.function?.arguments));
+  });
+  if (protocol === 'anthropic') return (type === 'content_block_start' && (payload.content_block?.type === 'tool_use' || payload.content_block?.text)) ||
+    (type === 'content_block_delta' && (payload.delta?.text || payload.delta?.partial_json));
+  if (type === 'response.output_item.added') return payload.item?.type === 'function_call';
+  if (type === 'response.completed' || type === 'response.incomplete') return Array.isArray(payload.response?.output) && payload.response.output.some(item =>
+    item?.type === 'function_call' || (Array.isArray(item?.content) && item.content.some(part =>
+      (part?.type === 'output_text' && part.text) || (part?.type === 'refusal' && part.refusal))));
+  return ['response.output_text.delta', 'response.refusal.delta', 'response.function_call_arguments.delta'].includes(type) && payload.delta;
+}
+
+export async function* readProtocolSseBatches(body, protocol, onFirstOutput) {
   let terminal = false;
   for await (const frames of readSseFrameBatches(body)) {
     const decodedFrames = [];
     for (const frame of frames) {
       const decoded = decodeSseFrame(frame);
-      if (decoded.data && decoded.data !== '[DONE]' && (!decoded.payload || typeof decoded.payload !== 'object' || Array.isArray(decoded.payload))) {
-        throw new Error('Upstream SSE frame contains invalid JSON');
+      try {
+        if (decoded.data && decoded.data !== '[DONE]' && (!decoded.payload || typeof decoded.payload !== 'object' || Array.isArray(decoded.payload))) {
+          throw new Error('Upstream SSE frame contains invalid JSON');
+        }
+        terminal = sseTerminal(protocol, decoded);
+        if (terminal && protocol !== 'openai' && !decoded.payload) throw new Error('Upstream terminal event has no JSON payload');
+        if (terminal && protocol === 'responses' && decoded.type !== `response.${decoded.payload.response?.status}`) {
+          throw new Error('Upstream Responses terminal status is missing or inconsistent');
+        }
+      } catch (error) {
+        // A later error in the same socket read must not discard valid deltas.
+        if (decodedFrames.length) yield decodedFrames;
+        throw error;
       }
-      if (sseTerminal(protocol, decoded)) terminal = true;
+      if (onFirstOutput && hasOutput(protocol, decoded)) {
+        onFirstOutput();
+        onFirstOutput = null;
+      }
       decodedFrames.push(decoded);
       if (terminal) break;
     }

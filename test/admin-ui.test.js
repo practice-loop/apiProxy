@@ -1,0 +1,66 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const script = readFileSync(new URL('../public/admin/app.js', import.meta.url), 'utf8');
+
+test('console fetches only page data, separates log filters and clears login state on exit', async () => {
+  const fields = new Map();
+  const select = id => {
+    if (!fields.has(id)) fields.set(id, {
+      value: '', classList: { toggle() {}, add() {}, remove() {} }, focus() {}, reset() {},
+      replaceChildren() { this.innerHTML = ''; }, addEventListener(type, fn) { this[type] = fn; }
+    });
+    return fields.get(id);
+  };
+  const storage = new Map([['relayAdminToken', 'obsolete']]);
+  const paths = [];
+  let release;
+  const sandbox = vm.createContext({
+    document: { querySelector: select, querySelectorAll: () => [], addEventListener() {} },
+    window: { addEventListener() {} }, Headers, AbortController, DOMException,
+    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+    sessionStorage: { getItem: key => storage.get(key), setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key) },
+    async fetch(url, options) {
+      const path = url.slice('/admin/api'.length);
+      paths.push(path);
+      if (path === '/login') {
+        assert.equal(JSON.parse(options.body).session, true);
+        return Response.json({ token: 'session-only', expires_at: Date.now() + 1800000 });
+      }
+      assert.equal(options.headers.get?.('authorization') ?? options.headers.authorization, 'Session session-only');
+      if (path.startsWith('/keys?')) await new Promise(resolve => { release = resolve; });
+      if (path.includes('page=')) return Response.json({ data: [], page: 1, total: 0, page_size: 10 });
+      return Response.json(path === '/fingerprints' ? { profiles: [] } : {});
+    }
+  });
+  vm.runInContext(script, sandbox);
+  assert.equal(storage.size, 0);
+  select('#admin-username').value = 'admin';
+  select('#admin-token').value = 'test-password';
+  await select('#auth-form').submit({ preventDefault() {} });
+  assert.equal(storage.get('relaySession'), 'session-only');
+  assert.ok(![...storage.values()].includes('test-password'));
+  assert.deepEqual(paths.splice(0), ['/login', '/overview?recent=0', '/requests?page=1&page_size=10&q=']);
+  const go = page => vm.runInContext(`navigatePage('${page}')`, sandbox);
+  await go('upstreams');
+  assert.deepEqual(paths.splice(0), ['/counts', '/upstreams?page=1&page_size=10&q=']);
+  await go('routes');
+  assert.deepEqual(paths.splice(0), ['/counts', '/routes?page=1&page_size=10&q=']);
+  const stale = go('keys');
+  vm.runInContext("state.queries.requests='term'", sandbox);
+  await go('requests');
+  release(); await stale;
+  assert.deepEqual(paths.splice(0), ['/counts', '/keys?page=1&page_size=10&q=', '/counts', '/requests?page=1&page_size=10&q=term']);
+  assert.equal(vm.runInContext('state.listResults.keys', sandbox), undefined);
+  await go('overview');
+  assert.deepEqual(paths.splice(0), ['/overview?recent=0', '/requests?page=1&page_size=10&q=']);
+  await go('settings');
+  assert.deepEqual(paths.splice(0), ['/counts', '/fingerprints']);
+  await select('#logout-btn').click();
+  assert.deepEqual(paths, ['/logout']);
+  assert.equal(storage.size, 0);
+  assert.equal(select('#content').innerHTML, '');
+  assert.equal(select('.shell').inert, true);
+});

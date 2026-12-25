@@ -85,7 +85,7 @@ test('HTTP/2 cancellation interrupts a stalled TLS handshake', async (t) => {
   for (let i = 0; i < 50 && sockets.size; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(sockets.size, 0);
 });
-test('cold HTTP/2 burst reserves session slots before connecting and caps an origin at four', async (t) => {
+test('cold HTTP/2 burst shares the pending handshake without replay or HTTP/1 spillover', async (t) => {
   const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
   const sessions = new Set();
   let h2Requests = 0;
@@ -112,7 +112,62 @@ test('cold HTTP/2 burst reserves session slots before connecting and caps an ori
 
   assert.equal(results.length, 32);
   assert.ok(results.every((result) => result === 'h1' || result === 'h2'));
-  assert.ok(sessions.size <= 4, `opened ${sessions.size} HTTP/2 sessions during a single cold-start burst`);
-  assert.ok(h2Requests > 0, 'burst exercised HTTP/2');
-  assert.ok(h1Requests > 0, 'requests over the connecting-session limit use HTTP/1.1');
+  assert.equal(sessions.size, 1);
+  assert.equal(h2Requests, 32);
+  assert.equal(h1Requests, 0);
+});
+
+test('cancelling the first cold caller leaves the shared handshake for its sibling', async (t) => {
+  const server = http2.createSecureServer({ key, cert, allowHTTP1: true });
+  const sessions = new Set();
+  const paths = [];
+  server.on('session', session => sessions.add(session));
+  server.on('stream', (stream, headers) => {
+    paths.push(headers[':path']);
+    stream.respond({ ':status': 200 });
+    stream.end('ok');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    for (const session of sessions) session.destroy();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const url = `https://127.0.0.1:${server.address().port}`;
+  const options = { method: 'POST', headers: {}, tls: { rejectUnauthorized: false } };
+  const ac = new AbortController();
+  const first = requestUpstream(`${url}/first`, { ...options, signal: ac.signal });
+  const sibling = requestUpstream(`${url}/sibling`, options);
+  ac.abort(new Error('cancel only first'));
+  await assert.rejects(first, /cancel only first/);
+  assert.equal(await (await sibling).text(), 'ok');
+  assert.deepEqual(paths, ['/sibling']);
+  assert.equal(sessions.size, 1);
+});
+
+test('a reduced peer stream limit releases excess cold reservations before sending POSTs', async (t) => {
+  const server = http2.createSecureServer({ key, cert, allowHTTP1: true, settings: { maxConcurrentStreams: 2 } });
+  const sessions = new Set();
+  const paths = [];
+  const versions = [];
+  server.on('session', session => sessions.add(session));
+  server.on('request', (req, res) => {
+    paths.push(req.url);
+    versions.push(req.httpVersionMajor);
+    req.resume();
+    res.end(req.url);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    for (const session of sessions) session.destroy();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const url = `https://127.0.0.1:${server.address().port}`;
+  const options = { method: 'POST', headers: {}, body: '{}', tls: { rejectUnauthorized: false } };
+  const expected = Array.from({ length: 6 }, (_, index) => `/${index}`);
+  const results = await Promise.all(expected.map(async path => (await requestUpstream(url + path, options)).text()));
+  assert.deepEqual(results, expected);
+  assert.deepEqual(paths.sort(), expected);
+  assert.equal(versions.filter(version => version === 2).length, 2);
 });

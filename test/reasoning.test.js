@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { adaptRequest } from '../src/adapt.js';
 import assert from 'node:assert/strict';
 import { chatRequestToResponses, responsesToChatCompletion, chatRequestToAnthropic, anthropicToChatCompletion } from '../src/protocol.js';
 import { chatToAnthropicMessage, chatToResponsesObject, anthropicRequestToChat, responsesRequestToChat } from '../src/translate.js';
@@ -73,4 +74,74 @@ test('Anthropic xhigh/max effort maps to OpenAI reasoning_effort without downgra
     const responses = chatRequestToResponses(chat);
     assert.equal(responses.reasoning.effort, effort);
   }
+});
+
+const messages = [{ role: 'user', content: 'hello' }];
+const convert = (source, protocol, params) => adaptRequest({ protocol, upstream_model: 'native' }, {
+  model: 'alias', ...(source === 'responses' ? { input: 'hello' } : { messages }), ...params
+}, source);
+
+test('budget thresholds match both directions; explicit Anthropic effort wins', () => {
+  for (const [budget_tokens, effort] of [[1024, 'low'], [4095, 'low'], [4096, 'medium'], [8191, 'medium'], [8192, 'high'], [16384, 'high']]) {
+    const settings = { max_tokens: 20000, thinking: { type: 'enabled', budget_tokens } };
+    assert.equal(convert('anthropic', 'openai', settings).reasoning_effort, effort, String(budget_tokens));
+    assert.equal(convert('anthropic', 'responses', settings).reasoning.effort, effort);
+    assert.equal(convert('anthropic', 'openai', { ...settings, output_config: { effort: 'max' } }).reasoning_effort, 'max');
+  }
+});
+
+test('all existing effort levels survive Chat and Responses conversion via Anthropic', () => {
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    for (const stream of [false, true]) {
+      const chat = convert('openai', 'anthropic', { reasoning_effort: effort, stream });
+      const responses = convert('responses', 'anthropic', { reasoning: { effort }, stream });
+      assert.deepEqual(responses, chat);
+      const back = convert('anthropic', 'openai', chat);
+      assert.equal(back.reasoning_effort, effort);
+      assert.equal(back.stream, stream);
+      assert.equal('thinking' in back, false);
+      assert.equal('output_config' in back, false);
+      assert.equal(convert('anthropic', 'responses', chat).reasoning.effort, effort);
+    }
+  }
+});
+
+test('a Chat destination receives one effort field, not a Responses options object', () => {
+  const reasoning = { effort: 'xhigh', summary: 'auto' };
+  const result = convert('responses', 'openai', { reasoning });
+  assert.equal(result.reasoning_effort, 'xhigh');
+  assert.equal('reasoning' in result, false);
+  for (const protocol of ['raw', 'responses']) assert.deepEqual(convert('responses', protocol, { reasoning }).reasoning, reasoning);
+});
+
+test('disabled reasoning does not silently enable a budget or request a summary', () => {
+  const thinking = { type: 'disabled' };
+  assert.equal(convert('anthropic', 'openai', { thinking }).reasoning_effort, 'none');
+  assert.deepEqual(convert('anthropic', 'responses', { thinking }).reasoning, { effort: 'none' });
+  assert.deepEqual(convert('openai', 'responses', { reasoning_effort: 'none' }).reasoning, { effort: 'none' });
+  assert.deepEqual(convert('openai', 'anthropic', { thinking }).thinking, thinking);
+  assert.throws(() => convert('openai', 'anthropic', { thinking, reasoning_effort: 'high' }), /disabled/);
+});
+
+test('explicit adaptive thinking uses output_config, preserves format, and never invents a budget', () => {
+  const thinking = { type: 'adaptive', display: 'summarized' };
+  const format = { type: 'json_schema', schema: { type: 'object' } };
+  const request = convert('openai', 'anthropic', { thinking, max_tokens: 2048, reasoning_effort: 'high', output_config: { format } });
+  assert.deepEqual(request.thinking, thinking);
+  assert.deepEqual(request.output_config, { format, effort: 'high' });
+  assert.deepEqual(convert('openai', 'anthropic', { thinking }).thinking, thinking);
+  assert.equal(convert('anthropic', 'openai', { thinking, output_config: { effort: 'low' } }).reasoning_effort, 'low');
+});
+
+test('catalog accepts only explicitly advertised effort values and supported defaults', async () => {
+  const { readModelEfforts } = await import('../src/model-catalog.js');
+  assert.deepEqual(readModelEfforts({ supported_reasoning_efforts: ['max', 'high', 'xhigh', 'max', 'unknown'], default_reasoning_effort: 'max' }), {
+    levels: ['high', 'xhigh', 'max'], preferred: 'max'
+  });
+  assert.deepEqual(readModelEfforts({ thinkingLevelMap: { high: 'high', xhigh: null, max: 'max' }, default_reasoning_level: 'xhigh' }), {
+    levels: ['high', 'max'], preferred: null
+  });
+  assert.equal(readModelEfforts({ reasoning: true }), null);
+  assert.equal(readModelEfforts({ reasoning: false, supported_reasoning_efforts: ['max'] }), null);
+  assert.equal(readModelEfforts({ capabilities: { effort: { supported: false, max: { supported: true } } } }), null);
 });

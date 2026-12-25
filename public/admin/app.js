@@ -1,11 +1,6 @@
 const numberFormatter = new Intl.NumberFormat('zh-CN');
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
-const SEARCH_FIELDS = {
-  upstreams: ['name', 'base_url', 'protocol', 'fingerprint'],
-  routes: ['public_model', 'upstream_name', 'upstream_model'],
-  keys: ['name', 'prefix']
-};
 const REFRESH_INTERVAL_MS = 15000;
 let refreshSequence = 0;
 let activeRefreshController = null;
@@ -13,7 +8,10 @@ let lastSuccessfulRefresh = 0;
 let refreshInterval = null;
 let fingerprintPoll = null;
 const refreshStatus = document.querySelector('#refresh-status');
-const state = { token: sessionStorage.getItem('relayAdminToken') || '', page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, listRequestSeq: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, searchIndex: {} };
+sessionStorage.removeItem('relayAdminToken'); // Discard legacy password storage without reading it.
+const emptyStateData = () => ({ page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, fingerprints: null });
+const state = { ...emptyStateData(), token: sessionStorage.getItem('relaySession') || '' };
+let sessionTimer;
 const content = document.querySelector('#content');
 const authBackdrop = document.querySelector('#auth-backdrop');
 const modalBackdrop = document.querySelector('#modal-backdrop');
@@ -32,23 +30,6 @@ function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 }
 function fmtNumber(value) { return numberFormatter.format(Number(value ?? 0)); }
-function filteredItems(key) {
-  const query = (state.queries[key] ?? '').trim().toLowerCase();
-  if (!query) return state[key];
-  const index = state.searchIndex[key];
-  return state[key].filter((item, position) => (index?.[position] ?? JSON.stringify(item).toLowerCase()).includes(query));
-}
-function currentPage(key, length, size = 10) {
-  const pages = Math.max(1, Math.ceil(length / size));
-  const page = Math.min(state.pageNo[key] ?? 1, pages);
-  state.pageNo[key] = page;
-  return { page, size, start: (page - 1) * size, pages };
-}
-function pager(key, length, size = 10) {
-  const page = currentPage(key, length, size);
-  if (page.pages <= 1) return '';
-  return `<nav class="pagination" aria-label="${esc(titles[key] ?? '列表')}分页"><span>共 ${fmtNumber(length)} 项</span><button class="button button-secondary button-small" data-page-step="-1" data-page-key="${key}" ${page.page === 1 ? 'disabled' : ''}>上一页</button><span>第 ${page.page} / ${page.pages} 页</span><button class="button button-secondary button-small" data-page-step="1" data-page-key="${key}" ${page.page === page.pages ? 'disabled' : ''}>下一页</button></nav>`;
-}
 function serverPager(key, result) {
   const pages = Math.max(1, Math.ceil(result.total / result.page_size));
   return `<nav class="pagination" aria-label="${esc(titles[key] ?? '列表')}分页"><span>共 ${fmtNumber(result.total)} 项</span><button class="button button-secondary button-small" data-page-step="-1" data-page-key="${key}" ${result.page === 1 ? 'disabled' : ''}>上一页</button><span>第 ${result.page} / ${pages} 页</span><button class="button button-secondary button-small" data-page-step="1" data-page-key="${key}" ${result.page === pages ? 'disabled' : ''}>下一页</button></nav>`;
@@ -62,20 +43,46 @@ function toast(message, type = 'success') {
   setTimeout(() => item.remove(), 3300);
 }
 function setAuthVisible(visible) {
+  document.querySelector('.shell').inert = visible;
   authBackdrop.classList.toggle('hidden', !visible);
-  if (visible) setTimeout(() => document.querySelector('#admin-token').focus(), 20);
+  if (visible) {
+    const username = document.querySelector('#admin-username');
+    const field = username.value.trim() ? document.querySelector('#admin-token') : username;
+    field.focus();
+  }
+}
+function lockConsole(message = '') {
+  clearInterval(refreshInterval);
+  clearTimeout(sessionTimer);
+  clearTimeout(fingerprintPoll);
+  clearTimeout(state.searchTimer);
+  refreshSequence++;
+  activeRefreshController?.abort();
+  sessionStorage.removeItem('relaySession');
+  sessionStorage.removeItem('relayExpires');
+  Object.assign(state, emptyStateData(), { token: '' });
+  closeModal();
+  toastStack.replaceChildren();
+  content.replaceChildren();
+  document.querySelector('#auth-form').reset();
+  for (const counter of document.querySelectorAll('.nav-count')) counter.textContent = '0';
+  setRefreshStatus('等待登录');
+  setAuthVisible(true);
+  showLoginError(message);
+}
+function scheduleLock(expires) {
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(() => lockConsole('登录已过期，请重新登录'), Math.max(0, expires - Date.now()));
 }
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  headers.set('authorization', `Bearer ${state.token}`);
+  const token = state.token;
+  if (token) headers.set('authorization', `Session ${token}`);
   if (options.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
   const response = await fetch(`/admin/api${path}`, { ...options, headers, cache: 'no-store' });
   const data = await response.json().catch(() => ({}));
-  if (response.status === 401) {
-    state.token = '';
-    sessionStorage.removeItem('relayAdminToken');
-    setAuthVisible(true);
-  }
+  if (token !== state.token) throw new DOMException('登录状态已变化', 'AbortError');
+  if (response.status === 401 && token) lockConsole(data.error?.message);
   if (!response.ok) {
     const error = new Error(data.error?.message || `请求失败 (${response.status})`);
     error.status = response.status;
@@ -96,26 +103,29 @@ async function refreshData({ render = true } = {}) {
   const controller = new AbortController();
   activeRefreshController = controller;
   setRefreshStatus('正在同步');
-  const listPage = ['upstreams', 'routes', 'keys'].includes(state.page) ? state.page : null;
-  const loadList = (key, size = 10, query = true) => api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=${size}&q=${encodeURIComponent(query ? state.queries[key] ?? '' : '')}`, { signal: controller.signal });
-  const supportKey = listPage === 'routes' ? 'upstreams' : listPage === 'upstreams' ? 'routes' : null;
+  const page = state.page;
+  const listPage = ['upstreams', 'routes', 'keys'].includes(page);
+  const signal = controller.signal;
+  const query = state.queries[page] ?? '';
+  const pageNo = state.pageNo[page] ?? 1;
+  const path = page === 'overview' ? 'requests' : page;
+  const loadPage = number => api(`/${path}?page=${number}&page_size=10&q=${encodeURIComponent(query)}`, { signal });
   try {
-    const [overview, requests, currentList, supportList, fingerprints] = await Promise.all([
-      api('/overview', { signal: controller.signal }), api(`/requests?page=${state.pageNo.overview ?? 1}&page_size=10&q=${encodeURIComponent(state.queries.requests ?? '')}`, { signal: controller.signal }),
-      listPage ? loadList(listPage) : Promise.resolve(null),
-      supportKey ? loadList(supportKey, 100, false) : Promise.resolve(null),
-      state.page === 'settings' ? api('/fingerprints', { signal: controller.signal }) : Promise.resolve(null)
+    const [overview, result, fingerprints] = await Promise.all([
+      api(page === 'overview' ? '/overview?recent=0' : '/counts', { signal }),
+      listPage || path === 'requests' ? loadPage(pageNo) : null,
+      page === 'settings' ? api('/fingerprints', { signal }) : null
     ]);
-    if (sequence !== refreshSequence) return false;
+    const last = result ? Math.max(1, Math.ceil(result.total / result.page_size)) : 1;
+    const rows = result && pageNo > last ? await loadPage(last) : result;
+    if (signal.aborted || sequence !== refreshSequence || state.page !== page || query !== (state.queries[page] ?? '')) return false;
+    if (rows) state.pageNo[page] = rows.page;
     if (fingerprints) state.fingerprints = fingerprints;
     state.overview = overview;
     if (listPage) {
-      state[listPage] = currentList.data;
-      state.listResults[listPage] = currentList;
-      state.searchIndex[listPage] = currentList.data.map((item) => SEARCH_FIELDS[listPage].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
-    }
-    if (supportKey && supportList) state[supportKey] = supportList.data;
-    state.requests = requests;
+      state[page] = rows.data;
+      state.listResults[page] = rows;
+    } else if (rows) state.requests = rows;
     state.loaded = true;
     lastSuccessfulRefresh = Date.now();
     setRefreshStatus(`更新于 ${timeFormatter.format(new Date(lastSuccessfulRefresh))}`);
@@ -135,7 +145,9 @@ async function refreshData({ render = true } = {}) {
   }
 }
 async function navigatePage(page) {
+  clearTimeout(state.searchTimer);
   state.page = page;
+  state.queries[page] ??= '';
   document.querySelector('#sidebar').classList.remove('open');
   document.querySelector('.mobile-overlay')?.classList.remove('open');
   if (!state.token) { renderPage(); return; }
@@ -153,16 +165,6 @@ function startAutoRefresh() {
   clearInterval(refreshInterval);
   if (!state.token) return;
   refreshInterval = setInterval(() => autoRefreshIfStale(true), REFRESH_INTERVAL_MS);
-}
-async function refreshList(key = state.page) {
-  const serial = (state.listRequestSeq[key] ?? 0) + 1;
-  state.listRequestSeq[key] = serial;
-  const result = await api(`/${key}?page=${state.pageNo[key] ?? 1}&page_size=10&q=${encodeURIComponent(state.queries[key] ?? '')}`);
-  if (serial !== state.listRequestSeq[key]) return;
-  state[key] = result.data;
-  state.listResults[key] = result;
-  state.searchIndex[key] = result.data.map((item) => SEARCH_FIELDS[key].map((field) => String(item[field] ?? '').toLowerCase()).join(' '));
-  renderPage({ animate: false });
 }
 function heading(title, subtitle, action = '') {
   return `<div class="page-heading"><div><div class="eyebrow">CONTROL PLANE / ${esc(title).toUpperCase()}</div><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div>${action ? `<div class="heading-actions">${action}</div>` : ''}</div>`;
@@ -215,7 +217,7 @@ function renderOverview() {
       <article class="panel"><div class="panel-header"><div><div class="panel-title">渠道请求量</div><div class="panel-subtitle">上游请求与 token 分类</div></div></div>${statsBars(overview.by_provider, 'requests', '次')}</article>
       <article class="panel"><div class="panel-header"><div><div class="panel-title">模型请求量</div><div class="panel-subtitle">客户端公开模型别名</div></div></div>${statsBars(overview.by_model, 'requests', '次')}</article></section>
     <section class="table-card"><div class="table-toolbar"><div><h2>最近请求</h2><p>记录不包含提示词、请求正文或密钥内容</p></div><button class="text-link" data-page="routes">路由设置 →</button></div>
-        ${recentPage.total ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型别名</th><th>上游</th><th>状态</th><th>耗时</th><th>时间</th></tr></thead><tbody>${recent.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td class="cell-primary">${esc(item.public_model || '—')}</td><td>${esc(item.upstream_name || '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td class="cell-mono">${fmtNumber(item.duration_ms)} ms</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('overview', recentPage)}` : emptyState('↗', '暂无请求记录', 'API 请求经过路由后会出现在这里。')}
+        ${recentPage.total ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型别名</th><th>上游</th><th>状态</th><th>耗时</th><th>时间</th></tr></thead><tbody>${recent.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td class="cell-primary">${esc(item.public_model || '—')}</td><td>${esc(item.upstream_name || '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td class="cell-mono">${fmtNumber(item.duration_ms)} ms</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('requests', recentPage)}` : emptyState('↗', '暂无请求记录', 'API 请求经过路由后会出现在这里。')}
     </section>`;
 }
 function renderUpstreams() {
@@ -223,7 +225,7 @@ function renderUpstreams() {
   const items = state.upstreams;
   const result = state.listResults.upstreams ?? { total: 0, page: 1, page_size: 10 };
   const rows = items.map((item) => {
-    const routed = state.routes.filter((route) => route.upstream_id === item.id).length;
+    const routed = item.route_count ?? 0;
     return `<tr><td><div class="provider-copy"><strong>${esc(item.name)}</strong><small>${esc(item.protocol.toUpperCase())} · ${esc(item.fingerprint ?? 'auto')} · ${esc(item.base_url)} · ${item.privacy_config?.enabled ? '自动脱敏开启' : '自动脱敏关闭'}</small></div></td><td>${badge(item.enabled)}</td><td><button class="action-button" data-action="toggle-upstream" data-id="${esc(item.id)}" data-enabled="${!item.enabled}">${item.enabled ? '停用渠道' : '启用渠道'}</button></td><td>${item.has_api_key ? '<span class="badge badge-on">已加密保存</span>' : '<span class="badge badge-warn">缺少凭据</span>'}</td><td><span class="key-prefix">${fmtNumber(item.model_count ?? 0)} 个候选模型</span> <span class="muted">/ ${fmtNumber(routed)} 条路由</span></td><td>${fmtDate(item.updated_at)}</td><td><div class="row-actions"><button class="action-button" data-action="discover-models" data-id="${esc(item.id)}">拉取模型</button><button class="action-button" data-action="select-import-models" data-id="${esc(item.id)}">选择导入</button><button class="action-button" data-action="edit-upstream" data-id="${esc(item.id)}">编辑</button><button class="action-button danger" data-action="delete-upstream" data-id="${esc(item.id)}">删除</button></div></td></tr>`;
   }).join('');
   return `${heading('上游渠道', '维护上游地址、凭据与渠道开关；模型列表从上游自动拉取，可一键导入为路由。', action)}
@@ -240,7 +242,7 @@ function renderRoutes() {
   const bulk = '<div class="bulk-actions"><label><input type="checkbox" data-select-page="routes"> 选择本页</label><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="enable">批量启用</button><button class="button button-secondary button-small" data-action="bulk-routes" data-bulk-action="disable">批量停用</button><button class="button button-danger button-small" data-action="bulk-routes" data-bulk-action="delete">批量删除</button></div>';
   return `${heading('模型路由', '配置客户端可见的模型别名、上游映射和分发权重。', action)}
      <div class="table-card"><div class="table-toolbar"><div><h2>显式路由 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>权重越高，平滑轮询中分配到的请求比例越大。</p></div><label class="search-box"><span>⌕</span><input id="table-search" value="${esc(state.queries.routes ?? '')}" placeholder="搜索模型、渠道" aria-label="搜索路由"></label></div>
-        ${result.total ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${serverPager('routes', result)}` : emptyState('⌘', '还没有模型路由', '先从渠道勾选导入模型，或手动添加模型路由。', state.upstreams.length ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}
+        ${result.total ? `${bulk}<div class="table-wrap"><table><thead><tr><th>选</th><th>客户端模型别名</th><th>上游映射</th><th>权重</th><th>状态</th><th>最近更新</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的路由</td></tr>'}</tbody></table></div>${serverPager('routes', result)}` : emptyState('⌘', '还没有模型路由', '先从渠道勾选导入模型，或手动添加模型路由。', state.overview?.upstreams_total ? '<button class="button button-primary button-small" data-action="add-route">添加模型路由</button>' : '<button class="button button-secondary button-small" data-page="upstreams">先添加上游渠道</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">路由示例</div><div class="panel-subtitle"><span class="code-inline">public-model → channel/model-id</span>。多个渠道可共用一个公开别名，例如 <span class="code-inline">fast-model → Provider A/model-x</span> 与 <span class="code-inline">fast-model → Provider B/model-y</span>，然后按权重分发。</div></div>`;
 }
 function renderKeys() {
@@ -259,7 +261,7 @@ function renderRequests() {
   const rows = result.data;
   return `${heading('请求记录', '按状态、模型与渠道查看最近的网关调用。')}
     <div class="table-card"><div class="table-toolbar"><div><h2>请求明细 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>只保存耗时、状态和 token 统计，不保存请求正文。</p></div><label class="search-box"><span>⌕</span><input id="request-search" value="${esc(query)}" placeholder="搜索模型、渠道、请求 ID" aria-label="搜索请求记录"></label></div>
-    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型</th><th>渠道</th><th>状态</th><th>耗时</th><th>输入 tokens</th><th>输出 tokens</th><th>时间</th></tr></thead><tbody>${rows.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td>${esc(item.public_model ?? '—')}</td><td>${esc(item.upstream_name ?? '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td>${fmtNumber(item.duration_ms)} ms</td><td>${fmtNumber(item.input_tokens)}</td><td>${fmtNumber(item.output_tokens)}</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('overview', result)}` : emptyState('↗', '没有匹配的请求', '更改搜索词或等待新的请求记录。')}</div>`;
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型</th><th>渠道</th><th>状态</th><th title="网关收到首个正文或工具事件的时间，不含思考与角色事件">首段输出</th><th>总耗时</th><th>输入 tokens</th><th>输出 tokens</th><th>时间</th></tr></thead><tbody>${rows.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td>${esc(item.public_model ?? '—')}</td><td>${esc(item.upstream_name ?? '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td>${item.first_output_ms == null ? '—' : `${fmtNumber(item.first_output_ms)} ms`}</td><td>${fmtNumber(item.duration_ms)} ms</td><td>${fmtNumber(item.input_tokens)}</td><td>${fmtNumber(item.output_tokens)}</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('requests', result)}` : emptyState('↗', '没有匹配的请求', '更改搜索词或等待新的请求记录。')}</div>`;
 }
 function renderFingerprintSettings() {
   const data = state.fingerprints;
@@ -342,7 +344,7 @@ function upstreamForm(item = null) {
     <label class="check-row"><input type="checkbox" name="enabled" ${item?.enabled !== false ? 'checked' : ''}> 启用此上游参与路由</label>
     <label class="field"><span class="field-label">客户端指纹伪装</span>
       <select name="fingerprint">${['auto','passthrough','codex','claude-code','opencode','zcode','deepseek','hermes','minis','workbuddy','cursor','pi','qoder','kilo','cline','roo','trae','copilot','grok','chrome','node'].map((name) => `<option value="${name}" ${(item?.fingerprint ?? 'auto') === name ? 'selected' : ''}>${FINGERPRINT_LABELS[name] ?? name}</option>`).join('')}</select>
-      <span class="field-hint">按选定客户端伪装 User-Agent、originator、anthropic-beta 等请求头与 TLS/HTTP2 握手特征。auto 透传当前客户端的 UA。</span>
+      <span class="field-hint">档位设置出站请求头和部分连接参数。auto 转发入站 User-Agent；Node 默认不添加 User-Agent，除非在附加请求头中指定。</span>
     </label>
     <label class="field"><span class="field-label">附加请求头（JSON，可选）</span><textarea name="extra_headers" placeholder='{"x-custom":"1"}'>${item?.extra_headers ? esc(JSON.stringify(item.extra_headers)) : ''}</textarea><span class="field-hint">最后覆盖写入，用于补充上游要求的特定头。</span></label>
     <label class="check-row"><input type="checkbox" name="privacy_enabled" ${item ? (item.privacy_config?.enabled ? 'checked' : '') : 'checked'}> 出站内容自动脱敏（内置识别，协议元数据与签名字段保持原样）</label>
@@ -360,13 +362,13 @@ function upstreamForm(item = null) {
     const saved = await api(editing ? `/upstreams/${encodeURIComponent(item.id)}` : '/upstreams', { method: editing ? 'PUT' : 'POST', body: JSON.stringify(body) });
     closeModal();
     try {
-      await refreshData();
       if (manual.length) {
         const imported = await api(`/upstreams/${encodeURIComponent(saved.id)}/import`, { method: 'POST', body: JSON.stringify({ models: manual }) });
         await refreshData();
         toast(`${editing ? '上游渠道已更新' : '上游渠道已添加'}，已按清单创建 ${imported.created} 条路由`);
         return;
       }
+      await refreshData();
       toast(`${editing ? '上游渠道已更新' : '上游渠道已添加'}，后台正在拉取模型；刷新列表后可查看结果`);
     } catch (error) {
       toast(`上游已保存，但刷新失败：${error.message}`, 'error');
@@ -390,10 +392,12 @@ function upstreamForm(item = null) {
   protocolInput.addEventListener('change', updateBaseUrlHint);
   updateBaseUrlHint();
 }
-function routeForm(route = null) {
-  if (!state.upstreams.length) { toast('请先添加至少一个上游渠道', 'error'); state.page = 'upstreams'; renderPage(); return; }
+async function routeForm(route = null) {
+  const { data: channels } = await api('/upstreams');
+  if (state.page !== 'routes') return;
+  if (!channels.length) { toast('请先添加至少一个上游渠道', 'error'); return navigatePage('upstreams'); }
   const editing = Boolean(route);
-  const options = state.upstreams.map((item) => `<option value="${esc(item.id)}" ${route?.upstream_id === item.id ? 'selected' : ''}>${esc(item.name)}${item.enabled ? '' : '（已停用）'}</option>`).join('');
+  const options = channels.map((item) => `<option value="${esc(item.id)}" ${route?.upstream_id === item.id ? 'selected' : ''}>${esc(item.name)}${item.enabled ? '' : '（已停用）'}</option>`).join('');
   openModal(editing ? '编辑模型路由' : '添加模型路由', 'MODEL ROUTING', `<form class="form-grid">
     <label class="field"><span class="field-label">上游渠道</span><select name="upstream_id" required>${options}</select><span class="field-hint" id="model-source-hint">选择渠道后会载入已发现的模型。</span></label>
     <div class="form-row"><label class="field"><span class="field-label">客户端模型别名</span><input name="public_model" required maxlength="160" value="${esc(route?.public_model)}" placeholder="例如：fast-model" autofocus></label><label class="field"><span class="field-label">上游模型 ID</span><input name="upstream_model" required maxlength="160" list="upstream-model-options" value="${esc(route?.upstream_model)}" placeholder="选择或输入模型 ID"><datalist id="upstream-model-options"></datalist></label></div>
@@ -409,14 +413,16 @@ function routeForm(route = null) {
   const list = modalBody.querySelector('#upstream-model-options');
   const hint = modalBody.querySelector('#model-source-hint');
   const loadModels = async () => {
-    const channel = state.upstreams.find((item) => item.id === select.value);
+    list.innerHTML = '';
+    const channel = channels.find((item) => item.id === select.value);
     if (!channel) return;
     if (!channel.model_count) { hint.textContent = '该渠道尚未拉取模型，可在“上游渠道”点“拉取模型”。仍可手动输入模型 ID。'; return; }
     try {
       const result = await api(`/upstreams/${encodeURIComponent(channel.id)}/models`);
+      if (select.value !== channel.id) return;
       list.innerHTML = result.data.map((row) => `<option value="${esc(row.model_id)}">${esc(row.display_name ?? row.model_id)}</option>`).join('');
       hint.textContent = `已载入 ${result.data.length} 个模型，可直接选择。`;
-    } catch (error) { hint.textContent = `载入模型失败：${error.message}`; }
+    } catch (error) { if (select.value === channel.id) hint.textContent = `载入模型失败：${error.message}`; }
   };
   select.addEventListener('change', loadModels);
   loadModels();
@@ -435,17 +441,18 @@ function keyForm() {
 }
 async function importSelectedModels(upstream) {
   const result = await api(`/upstreams/${encodeURIComponent(upstream.id)}/models`);
+  if (state.page !== 'upstreams') return;
+  if (state.page !== 'upstreams') return;
   const rows = result.data ?? [];
-  const imported = new Set(state.routes.filter((route) => route.upstream_id === upstream.id).map((route) => route.upstream_model));
   const options = rows.map((row) => {
-    const exists = imported.has(row.model_id);
+    const exists = Boolean(row.routed);
     return `<label class="check-row"><input type="checkbox" name="models" value="${esc(row.model_id)}" ${exists ? 'disabled' : 'checked'}> <span>${esc(row.display_name ?? row.model_id)}</span>${exists ? '<span class="muted">已导入</span>' : ''}</label>`;
   }).join('');
   openModal(`选择导入模型 · ${upstream.name}`, 'SELECT MODELS', `<form class="form-grid">
     <label class="field"><span class="field-label">公开模型名前缀（可选）</span><input name="prefix" maxlength="40" placeholder="例如：team-"></label>
     <label class="field"><span class="field-label">路由权重</span><input name="weight" type="number" min="1" max="1000" value="1" required></label>
     <div class="model-select-list">${options || '<span class="muted">没有已发现模型，请先拉取模型列表。</span>'}</div>
-    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit" ${rows.every((row) => imported.has(row.model_id)) ? 'disabled' : ''}>导入所选模型</button></div>
+    <div class="form-error"></div><div class="form-actions"><button type="button" class="button button-secondary" data-close>取消</button><button class="button button-primary" type="submit" ${rows.every((row) => Boolean(row.routed)) ? 'disabled' : ''}>导入所选模型</button></div>
   </form>`, async (formData) => {
     const models = [...new Set(formData.getAll('models').flatMap((value) => String(value).split(',').map((model) => model.trim()).filter(Boolean)))];
     if (!models.length) throw new Error('至少选择一个尚未导入的模型');
@@ -484,9 +491,12 @@ document.querySelector('#auth-form').addEventListener('submit', async (event) =>
   const password = document.querySelector('#admin-token').value;
   showLoginError('');
   try {
-    await api('/login', { method: 'POST', body: JSON.stringify({ username, password }) });
-    state.token = password;
-    sessionStorage.setItem('relayAdminToken', state.token);
+    const session = await api('/login', { method: 'POST', body: JSON.stringify({ username, password, session: true }) });
+    if (!session.token || !Number.isFinite(session.expires_at)) throw new Error('服务端未返回有效会话');
+    state.token = session.token;
+    sessionStorage.setItem('relaySession', session.token);
+    sessionStorage.setItem('relayExpires', session.expires_at);
+    scheduleLock(session.expires_at);
     document.querySelector('#admin-token').value = '';
     setAuthVisible(false);
     renderInitialLoading();
@@ -498,7 +508,17 @@ document.querySelector('#auth-form').addEventListener('submit', async (event) =>
       startAutoRefresh();
     }
   }
-  catch (error) { state.token = ''; sessionStorage.removeItem('relayAdminToken'); showLoginError(error.message); }
+  catch (error) { if (error.name !== 'AbortError') showLoginError(error.message); }
+});
+document.querySelector('#logout-btn').addEventListener('click', async () => {
+  const token = state.token;
+  lockConsole();
+  try {
+    const response = await fetch('/admin/api/logout', { method: 'POST', headers: { authorization: `Session ${token}` }, cache: 'no-store' });
+    if (!response.ok && response.status !== 401) throw new Error();
+  } catch {
+    if (!state.token) showLoginError('本页已退出，服务端未确认会话撤销。');
+  }
 });
 document.querySelector('#refresh-btn').addEventListener('click', async () => {
   const button = document.querySelector('#refresh-btn');
@@ -517,9 +537,11 @@ document.querySelector('.mobile-overlay').addEventListener('click', () => { docu
 document.querySelector('#content').addEventListener('click', async (event) => {
   const pageButton = event.target.closest('[data-page-step]');
   if (pageButton) {
+    activeRefreshController?.abort();
     const key = pageButton.dataset.pageKey;
     state.pageNo[key] = Math.max(1, (state.pageNo[key] ?? 1) + Number(pageButton.dataset.pageStep));
-    if (['upstreams', 'routes', 'keys'].includes(key)) await refreshList(key); else await refreshData();
+    try { await refreshData(); } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); }
+    if (state.token) { try { await refreshData(); } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); } }
     return;
   }
   const navButton = event.target.closest('[data-page]');
@@ -575,8 +597,8 @@ document.querySelector('#content').addEventListener('click', async (event) => {
       await refreshData(); toast(`渠道“${upstream.name}”已${button.dataset.enabled === 'true' ? '启用' : '停用'}`);
     }
     if (action === 'delete-upstream' && upstream) await removeItem(`/upstreams/${encodeURIComponent(id)}`, `删除“${upstream.name}”并一并删除它的模型路由`, '上游渠道已删除');
-    if (action === 'add-route') routeForm();
-    if (action === 'edit-route' && route) routeForm(route);
+    if (action === 'add-route') await routeForm();
+    if (action === 'edit-route' && route) await routeForm(route);
     if (action === 'delete-route' && route) await removeItem(`/routes/${encodeURIComponent(id)}`, `删除模型路由“${route.public_model}”`, '模型路由已删除');
     if (action === 'add-key') keyForm();
     if (action === 'delete-key' && key) await removeItem(`/keys/${encodeURIComponent(id)}`, `删除密钥“${key.name}”`, '访问密钥已删除');
@@ -625,44 +647,30 @@ document.querySelector('#content').addEventListener('submit', async (event) => {
   if (form.get('new_password') !== form.get('confirm_password')) { error.textContent = '两次输入的新密码不一致'; return; }
   try {
     await api('/settings/admin-password', { method: 'PUT', body: JSON.stringify({ current_password: form.get('current_password'), new_password: form.get('new_password') }) });
-    state.token = form.get('new_password');
-    sessionStorage.setItem('relayAdminToken', state.token);
-    event.target.reset(); toast('管理员密码已更新');
+    lockConsole('密码已更新，请使用新密码登录');
   } catch (err) { error.textContent = err.message; }
 });
 document.querySelector('#content').addEventListener('input', (event) => {
-  if (event.target.id === 'request-search') {
-    state.queries.requests = event.target.value;
-    clearTimeout(state.requestSearchTimer);
-    state.requestSearchTimer = setTimeout(async () => {
-      try {
-        const query = state.queries.requests;
-        const params = new URLSearchParams({ page: '1', page_size: '10', q: query });
-        state.pageNo.overview = 1;
-        const requests = await api(`/requests?${params}`);
-        if (query !== state.queries.requests) return;
-        state.requests = requests;
-        renderPage({ animate: false });
-        const input = document.querySelector('#request-search');
-        input?.focus(); input?.setSelectionRange(input.value.length, input.value.length);
-      } catch (error) { toast(error.message, 'error'); }
-    }, 220);
-    return;
-  }
-  if (event.target.id !== 'table-search') return;
-  state.queries[state.page] = event.target.value;
-  state.pageNo[state.page] = 1;
-  const caret = event.target.selectionStart;
-  const key = state.page;
-  clearTimeout(state.tableSearchTimer);
-  state.tableSearchTimer = setTimeout(async () => {
+  const { id, value } = event.target;
+  if (!['request-search', 'table-search'].includes(id)) return;
+  const page = state.page;
+  state.queries[page] = value;
+  state.pageNo[page] = 1;
+  clearTimeout(state.searchTimer);
+  activeRefreshController?.abort();
+  state.searchTimer = setTimeout(async () => {
+    if (!state.token || state.page !== page) return;
     try {
-      const query = state.queries[key];
-      await refreshList(key);
-      if (query !== state.queries[key]) return;
-      const search = document.querySelector('#table-search');
-      search?.focus(); search?.setSelectionRange(search.value.length, search.value.length);
-    } catch (error) { toast(error.message, 'error'); }
+      if (!await refreshData({ render: false })) return;
+      const previous = document.querySelector(`#${id}`);
+      const focused = previous && document.activeElement === previous;
+      renderPage({ animate: false });
+      if (focused) {
+        const search = document.querySelector(`#${id}`);
+        search?.focus();
+        search?.setSelectionRange(previous.selectionStart, previous.selectionEnd);
+      }
+    } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); }
   }, 220);
 });
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
@@ -670,14 +678,14 @@ document.addEventListener('visibilitychange', () => { autoRefreshIfStale(true); 
 window.addEventListener('focus', autoRefreshIfStale);
 
 if (state.token) {
+  scheduleLock(Number(sessionStorage.getItem('relayExpires')));
   renderInitialLoading();
-  refreshData().then(() => { setAuthVisible(false); startAutoRefresh(); }).catch((error) => {
-    if (!state.token) { setAuthVisible(true); showLoginError(error.message); return; }
+  refreshData().then(() => { if (state.token) { setAuthVisible(false); startAutoRefresh(); } }).catch((error) => {
+    if (!state.token) return;
     setAuthVisible(false);
     if (!state.loaded) renderInitialLoadError(error.message);
     startAutoRefresh();
   });
 } else {
   setAuthVisible(true);
-  renderPage();
 }

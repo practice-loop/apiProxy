@@ -59,7 +59,7 @@ taskkill /PID <pid> /F
 - **视觉主题**：深色靛蓝渐层、玻璃质感面板、青紫数据图表、状态光效与轻量入场动画；支持窄屏布局、键盘焦点与减少动态效果设置。
 - **总览**：24 小时逐小时趋势、成功率、平均耗时、状态分类、渠道/模型排行、输入/输出 token 和分页请求日志；登录后自动加载数据，并每 15 秒同步当前页面，切回浏览器标签时补刷新。
 - **上游渠道**：选择协议、base URL、API key 和启用状态；Responses、OpenAI、Anthropic 自动识别并补齐末尾 `/v1`，Raw 保留输入路径；key 使用 AES-256-GCM 加密保存，管理界面不回显。
-- **客户端指纹伪装**：每渠道可选 Codex / Claude Code / Cursor / Cline / pi 等 19 种档位，或透传当前客户端；同步伪装 TLS 与 HTTP/2 握手特征。
+- **渠道客户端档位**：按渠道设置出站标识头，或转发当前客户端的白名单头；TLS 与 HTTP/2 仍由 Node.js 实现。
 - **仅路由别名对外**：`/v1/models` 只列出模型路由中启用的公开别名，`POST /v1/chat/completions`、`/v1/responses`、`/v1/messages` 也只接受别名。上游模型原名（含新添加渠道后发现的模型）不会出现在客户端列表，按原名调用返回 403，新增渠道也不会自动扩大接口可见范围。
 - **模型自动发现**：保存渠道后自动请求上游 `/models`（Anthropic 走 `/v1/models`）并缓存，作为“选择导入/导入全部”的候选清单；发现结果本身不对外暴露，也不参与路由。
 - **一键导入（可选）**：用“导入全部”或“选择导入”把上游模型批量生成为显式路由；“公开模型名前缀”留空时别名就等于上游模型 ID。上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
@@ -69,14 +69,15 @@ taskkill /PID <pid> /F
 - **管理设置**：修改至少 6 位的管理员密码；导出/合并导入渠道与模型路由 JSON。导出文件不含 API Key；导入时匹配现有渠道会沿用本机密钥，新渠道可在 JSON 中填 `api_key`。不导入客户端访问密钥。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
 
-## 客户端指纹伪装（绕过上游客户端白名单）
+## 渠道客户端档位
 
-部分上游只允许特定编程客户端（Codex、Claude Code、Cursor、Cline、pi 等）访问，按 `User-Agent`、`originator`、`anthropic-beta`、`x-app` 等请求头以及 TLS/HTTP2 握手特征判定。网关按渠道配置伪装这些特征：
+渠道档位可以设置 `User-Agent`、`originator`、`anthropic-beta`、`x-app` 等请求头。档位不等同于实际客户端，也不改变上游协议、鉴权或模型权限。
 
 - 渠道表单“客户端指纹伪装”下拉：`auto` / `passthrough` / `codex` / `claude-code` / `opencode` / `zcode` / `deepseek` / `hermes` / `minis` / `workbuddy` / `cursor` / `pi` / `qoder` / `kilo` / `cline` / `roo` / `trae` / `copilot` / `grok` / `chrome` / `node`。
 - `auto`（默认）：透传入站请求的 UA、`originator`、`version`、`session_id`、`x-stainless-*`、`anthropic-beta`、`anthropic-version`、`x-app`、`x-client-name` 等白名单头；客户端没带 UA 时回落到 Codex 指纹。
 - 固定档位：写入该客户端的 UA 版本号与配套头，例如 `claude-code` 会发 `user-agent: claude-cli/<当前版本> (external, cli)`、`x-app: cli`、`anthropic-version: 2023-06-01`、`anthropic-beta: claude-code-20250219,oauth-2025-04-20,...`。
-- TLS/HTTP2：按档位设置 TLS 版本、密码套件顺序、曲线、签名算法、ALPN 与 HTTP/2 SETTINGS（`headerTableSize`、`initialWindowSize`、`maxHeaderListSize` 等）；上游请求走 `node:http2`（ALPN 协商失败自动回落 HTTP/1.1），保持头部插入顺序。
+- `node`（Node 默认）：使用 Node.js 默认 TLS 与 HTTP/2 参数，不发送预设或入站的 `User-Agent`；在「附加请求头」显式配置时仍会发送。
+- 其他档位可设置 Node.js 支持的部分 TLS 和 HTTP/2 参数；这不是对真实客户端握手的逐字节复现。
 - “附加请求头（JSON）”最后覆盖写入，用于补充上游额外要求的头。
 
 实现位于 `src/fingerprint.js`（档位表与头部合并）、`src/transport.js`（HTTP/2/1.1 客户端与 TLS 参数）。`authorization` / `x-api-key` 始终替换为渠道凭据，不会透传客户端凭据；`accept` 不会被客户端的 `*/*` 覆盖，避免破坏 SSE。
@@ -94,7 +95,9 @@ taskkill /PID <pid> /F
 - `FINGERPRINT_CODEX_VERSION` 等环境变量可固定单个版本；控制台会显示有效版本。
 - 同步仅更新 HTTP 头中的版本标识，不安装客户端软件，也不改动 TLS/HTTP/2 实现。
 
-管理 API 均需管理员 Bearer 身份：`GET /admin/api/fingerprints` 查询状态，`POST /admin/api/fingerprints/sync` 返回 202 并启动手动检查。界面轮询并显示逐个来源的结果。
+旧版管理客户端可继续使用管理员 Bearer 密码。控制台登录请求额外携带 `session: true`，服务端返回 30 分钟绝对有效期的随机会话；控制台只把会话令牌存于当前标签页的 sessionStorage，不保存管理员密码。管理 API 使用 `Authorization: Session <token>`，`POST /admin/api/logout` 撤销当前会话，修改管理员密码会撤销全部存活会话。`GET /admin/api/fingerprints` 查询状态，`POST /admin/api/fingerprints/sync` 返回 202 并启动手动检查。
+
+`GET /admin/api/overview` 保留 `recent` 字段供旧客户端使用；`?recent=0` 返回不带最近 200 条日志的精简总览；新增 `GET /admin/api/counts` 只返回渠道、路由、模型和密钥计数。流式请求记录的 `first_output_ms` 表示收到首个正文或工具增量的耗时，不保存正文。
 
 ## 渠道协议与映射
 
@@ -153,7 +156,27 @@ claude-model   Provider C  claude-sonnet      1
 - 入站断连会取消上游请求。上游 deadline 超时按 504 记账，SSE 会发送协议错误事件并正常结束流，Raw 透传只关闭响应流；客户端断连按 499 记账，HTTP/2 单流 reset 不会停用同一连接上的其他请求。
 - 非 Raw SSE 保留公开模型别名；Raw 的状态、响应头（含 `Retry-After`）和响应字节流继续直通。普通上游 429 也向客户端传递 `Retry-After`。
 - Anthropic cache-read 与 cache-creation token 纳入 Chat `prompt_tokens` 和 `total_tokens`；缓存细项保留在 `prompt_tokens_details`。Responses 的正式 incomplete 结果按上游状态映射，不误报为完整成功。
-- Chat 转 Anthropic 时，推理预算高于客户端显式 `max_tokens` 会返回参数错误；未显式给出上限时，按 effort 设置合理的上游上限。
+
+### 模型列表和客户端的思考等级菜单
+
+`GET /v1/models` 与单模型详情只查询本地已启用的路由。上游在模型清单中明确声明等级时，公开别名会附带 `supported_reasoning_efforts`（字符串数组）与 `supported_reasoning_levels`（对象数组）。同一别名有多个启用映射时只列共同等级；缺少清单或声明时不猜测。升级前保存的模型清单可在「上游渠道 → 拉取模型」手动更新一次，启动和读取模型列表都不会触发上游请求。
+
+Pi 1.10 的自定义模型选项来自本机 `~/.pi/agent/models.json`，不是网关列表。对确认支持两档的别名，在对应的 `providers.<provider>.models[]` 条目中保留原字段并添加 `"reasoning": true`、`"thinkingLevelMap": { "xhigh": "xhigh", "max": "max" }`。已有映射时只合并缺少的键。打开 `/model` 重新选择该别名，再用 `/thinking` 选档。菜单显示与上游是否接受是两件事。
+
+### 思考等级的跨协议映射
+
+同协议与 Raw 保留客户端的原始思考配置。跨协议转到 Chat 时使用 `reasoning_effort`，转到 Responses 时使用 `reasoning.effort`，不额外发送其他协议的思考配置对象。
+
+| Chat / Responses 等级 | 转到 Anthropic 的默认设置 | 从 Anthropic 预算推断等级 |
+|---|---|---|
+| `low` | `thinking.budget_tokens: 1024` | 小于 4096 的正整数 |
+| `medium` | `thinking.budget_tokens: 4096` | 4096–8191 |
+| `high` | `thinking.budget_tokens: 8192` | 8192 及以上 |
+| `xhigh` / `max` | `output_config.effort` 原值 | 只按显式等级转发，不按预算猜测 |
+
+- Anthropic 转出时，显式 `output_config.effort` 优先于预算推断；`thinking.type: disabled` 对应 `none`，不自动请求思考摘要。
+- Chat 转 Anthropic 时，显式 `thinking.type: adaptive` 保持自适应，等级写入 `output_config.effort`；手动预算必须小于显式输出上限，否则网关返回 400。未指定上限时网关为预算预留输出空间。
+- 上表是网关的参数映射规则，不代表每个上游模型都支持所有等级。
 
 ## API 路由
 
@@ -218,7 +241,7 @@ SQLite 与自动生成的主密钥写入 `gateway-data` 命名卷。Compose 默�
 
 - 隐私脱敏覆盖结构化密钥字段与 URL 敏感值；内置邮箱规则限定匹配长度，自定义正则限制复杂度与重复上限。
 - 转换 SSE、Anthropic SSE 与 Raw 响应均等待客户端 drain 并传播断连；上游数据在背压期间暂停读取。
-- HTTP/2 冷启动先占用建连名额，再发起连接；同时建连与已就绪 session 均受单源池上限约束。
+- HTTP/2 冷启动的并发请求共享同源 TLS 建连结果，每个调用仍使用独立 HTTP/2 stream；连接失败或取消不重放请求，按远端 SETTINGS 上限释放超额冷启动预留。
 - 访问密钥不再绑定模型 ACL：新旧密钥均动态访问所有已启用的显式模型路由；新增路由后现有密钥立即可用，停用路由后立即失去该模型访问权。旧密钥没有加密副本时，首次复制会重新生成 token 并让旧 token 失效；删除密钥会移除数据库记录并立即使 token 失效。
 - 网关启动与 `/healthz` 不检测上游渠道；渠道模型清单仅在创建/更新渠道、点击手动发现或其他明确的管理操作时请求，不作为渠道健康判断。
 - 请求日志默认保留 30 天，分批清理；FTS5 trigram 加速检索，总览 24 小时数据改为单次日志分组扫描。

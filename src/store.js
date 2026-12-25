@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,8 +18,8 @@ function flushPending() {
     const rows = pendingLogs; pendingLogs = [];
     try {
       db.exec('BEGIN');
-      const insert = db.prepare(`INSERT INTO request_logs(request_id, key_prefix, public_model, upstream_id, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insert = db.prepare(`INSERT INTO request_logs(request_id, key_prefix, public_model, upstream_id, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at, first_output_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const row of rows) insert.run(...row);
       db.exec('COMMIT');
     } catch (error) {
@@ -73,6 +74,7 @@ db.exec(`
     UNIQUE(public_model, upstream_id, upstream_model)
   );
   CREATE INDEX IF NOT EXISTS idx_model_routes_lookup ON model_routes(public_model, enabled);
+  CREATE INDEX IF NOT EXISTS idx_model_routes_upstream_model ON model_routes(upstream_id, upstream_model);
   CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
     prefix TEXT NOT NULL UNIQUE,
@@ -109,10 +111,17 @@ db.exec(`
     display_name TEXT,
     created_at INTEGER,
     discovered_at INTEGER NOT NULL,
+    effort_metadata TEXT,
     PRIMARY KEY (upstream_id, model_id)
   );
   CREATE INDEX IF NOT EXISTS idx_discovered_models_model ON discovered_models(model_id);
 `);
+if (!db.prepare('PRAGMA table_info(request_logs)').all().some(column => column.name === 'first_output_ms')) {
+  db.exec('ALTER TABLE request_logs ADD COLUMN first_output_ms INTEGER');
+}
+if (!db.prepare('PRAGMA table_info(discovered_models)').all().some(column => column.name === 'effort_metadata')) {
+  db.exec('ALTER TABLE discovered_models ADD COLUMN effort_metadata TEXT');
+}
 let requestLogFtsAvailable = false;
 try {
   db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(public_model, upstream_name, request_id, status, content='request_logs', content_rowid='id', tokenize='trigram')");
@@ -153,6 +162,11 @@ if (!upstreamColumns.includes('fingerprint')) db.exec("ALTER TABLE upstreams ADD
 if (!upstreamColumns.includes('extra_headers')) db.exec('ALTER TABLE upstreams ADD COLUMN extra_headers TEXT');
 if (!upstreamColumns.includes('request_passthrough')) db.exec('ALTER TABLE upstreams ADD COLUMN request_passthrough TEXT');
 if (!upstreamColumns.includes('privacy_config')) db.exec('ALTER TABLE upstreams ADD COLUMN privacy_config TEXT');
+// A changed channel may serve a different model catalog, even if discovery fails.
+db.exec(`CREATE TRIGGER IF NOT EXISTS reset_model_efforts AFTER UPDATE OF base_url, protocol, api_key_enc, fingerprint, extra_headers ON upstreams
+  WHEN OLD.base_url IS NOT NEW.base_url OR OLD.protocol IS NOT NEW.protocol OR OLD.api_key_enc IS NOT NEW.api_key_enc
+    OR OLD.fingerprint IS NOT NEW.fingerprint OR OLD.extra_headers IS NOT NEW.extra_headers
+  BEGIN UPDATE discovered_models SET effort_metadata=NULL WHERE upstream_id=NEW.id AND effort_metadata IS NOT NULL; END`);
 const apiKeyColumns = db.prepare('PRAGMA table_info(api_keys)').all().map((column) => column.name);
 if (!apiKeyColumns.includes('secret_enc')) db.exec('ALTER TABLE api_keys ADD COLUMN secret_enc TEXT');
 
@@ -174,16 +188,49 @@ const safeRoute = (row) => row ? ({
   created_at: row.created_at, updated_at: row.updated_at
 }) : null;
 
+// Logs are append-only except for retention. Reuse a fixed snapshot for up to
+// one hour; reconcile both edges of the rolling window using indexed ranges.
+let logSnapshot = null;
+function aggregateRange(filter, ...args) {
+  return db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour,
+      upstream_name, public_model,
+      CASE WHEN status < 400 THEN 'success' WHEN status < 500 THEN 'client_error' ELSE 'upstream_error' END AS category,
+      COUNT(*) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+      SUM(duration_ms) AS duration_total
+      FROM request_logs WHERE ${filter}
+      GROUP BY hour, upstream_name, public_model, category`).all(...args);
+}
+function logAggregates(now) {
+  const cutoff = now - 86400000;
+  const version = db.prepare('PRAGMA data_version').get().data_version;
+  const lastId = db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM request_logs').get().id;
+  const base = logSnapshot;
+  if (!base || version !== base.version || cutoff < base.cutoff || cutoff - base.cutoff >= 3600000 || lastId - base.lastId > 4096) {
+    const rows = aggregateRange('created_at >= ?', cutoff);
+    // Bound retained groups even when most requests have a distinct model name.
+    logSnapshot = rows.length <= 16384 ? { cutoff, version, lastId, rows } : null;
+    return rows;
+  }
+  // Unary + keeps the append scan on the rowid range rather than the entire day.
+  const tail = lastId === base.lastId ? [] : aggregateRange('id > ? AND +created_at >= ?', base.lastId, cutoff);
+  const expired = aggregateRange('created_at >= ? AND created_at < ? AND id <= ?', base.cutoff, cutoff, base.lastId);
+  for (const row of expired) {
+    row.requests *= -1; row.input_tokens *= -1; row.output_tokens *= -1; row.duration_total *= -1;
+  }
+  return base.rows.concat(tail, expired);
+}
+
 export const store = {
   listUpstreams(options = null) {
-    const base = `SELECT u.*, (SELECT COUNT(*) FROM discovered_models d WHERE d.upstream_id=u.id) AS model_count FROM upstreams u`;
-    if (!options) return db.prepare(`${base} ORDER BY u.created_at DESC, u.id`).all().map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0 }));
+    const base = `SELECT u.*, (SELECT COUNT(*) FROM discovered_models d WHERE d.upstream_id=u.id) AS model_count,
+      (SELECT COUNT(*) FROM model_routes r WHERE r.upstream_id=u.id) AS route_count FROM upstreams u`;
+    if (!options) return db.prepare(`${base} ORDER BY u.created_at DESC, u.id`).all().map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0, route_count: row.route_count }));
     const pattern = `%${options.query.replace(/[!%_]/g, '!$&')}%`;
     const where = options.query ? " WHERE u.name LIKE ? ESCAPE '!' OR u.base_url LIKE ? ESCAPE '!'" : '';
     const args = options.query ? [pattern, pattern] : [];
     const total = db.prepare(`SELECT COUNT(*) AS total FROM upstreams u${where}`).get(...args).total;
     const rows = db.prepare(`${base}${where} ORDER BY u.created_at DESC, u.id LIMIT ? OFFSET ?`).all(...args, options.pageSize, (options.page - 1) * options.pageSize);
-    return { data: rows.map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0 })), total, page: options.page, page_size: options.pageSize };
+    return { data: rows.map((row) => ({ ...safeUpstream(row), model_count: row.model_count ?? 0, route_count: row.route_count })), total, page: options.page, page_size: options.pageSize };
   },
   getUpstream(id) {
     return db.prepare('SELECT * FROM upstreams WHERE id = ?').get(id) ?? null;
@@ -278,8 +325,23 @@ export const store = {
   hasModelRoutes(publicModel) {
     return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE public_model=? LIMIT 1').get(publicModel));
   },
-  hasRouteTriple(publicModel, upstreamId, upstreamModel) {
-    return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE public_model=? AND upstream_id=? AND upstream_model=?').get(publicModel, upstreamId, upstreamModel));
+  importModels(upstreamId, modelIds, { weight = 1, prefix = '' } = {}) {
+    const insert = db.prepare(`INSERT INTO model_routes(id, public_model, upstream_id, upstream_model, weight, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(public_model, upstream_id, upstream_model) DO NOTHING`);
+    const models = [];
+    const now = Date.now();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const modelId of modelIds) {
+        const alias = prefix + modelId;
+        if (insert.run(randomUUID(), alias, upstreamId, modelId, weight, now, now).changes) models.push(alias);
+      }
+      db.exec('COMMIT');
+      return { created: models.length, skipped: modelIds.length - models.length, models };
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   },
   hasUpstreamModelRoute(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM model_routes WHERE upstream_model=? LIMIT 1').get(modelId));
@@ -289,8 +351,8 @@ export const store = {
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM discovered_models WHERE upstream_id=?').run(upstreamId);
-      const insert = db.prepare('INSERT OR REPLACE INTO discovered_models(upstream_id, model_id, display_name, created_at, discovered_at) VALUES (?, ?, ?, ?, ?)');
-      for (const model of models) insert.run(upstreamId, model.id, model.display_name ?? null, model.created_at ?? null, now);
+      const insert = db.prepare('INSERT OR REPLACE INTO discovered_models(upstream_id, model_id, display_name, created_at, discovered_at, effort_metadata) VALUES (?, ?, ?, ?, ?, ?)');
+      for (const model of models) insert.run(upstreamId, model.id, model.display_name ?? null, model.created_at ?? null, now, model.efforts ? JSON.stringify(model.efforts) : null);
       db.exec('COMMIT');
       return models.length;
     } catch (error) {
@@ -301,11 +363,12 @@ export const store = {
   clearDiscoveredModels(upstreamId) {
     return db.prepare('DELETE FROM discovered_models WHERE upstream_id=?').run(upstreamId).changes;
   },
-  listDiscoveredModels() {
-    return db.prepare(`SELECT d.*, u.name AS upstream_name, u.protocol AS protocol,
+  listDiscoveredModels(upstreamId = null) {
+    return db.prepare(`SELECT d.upstream_id, d.model_id, d.display_name, d.created_at, d.discovered_at, u.name AS upstream_name, u.protocol AS protocol,
       EXISTS(SELECT 1 FROM model_routes r WHERE r.upstream_id=d.upstream_id AND r.upstream_model=d.model_id) AS routed
       FROM discovered_models d JOIN upstreams u ON u.id=d.upstream_id
-      ORDER BY d.upstream_id, d.model_id`).all();
+      ${upstreamId === null ? '' : 'WHERE d.upstream_id=?'}
+      ORDER BY d.upstream_id, d.model_id`).all(...(upstreamId === null ? [] : [upstreamId]));
   },
   hasDiscoveredModel(modelId) {
     return Boolean(db.prepare('SELECT 1 FROM discovered_models WHERE model_id=? LIMIT 1').get(modelId));
@@ -341,11 +404,13 @@ export const store = {
     db.prepare(`INSERT INTO app_settings(setting_key, setting_value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`).run(key, value, Date.now());
   },
-  listPublicModels() {
-    // Only explicitly configured aliases are advertised; discovered upstream model IDs stay internal.
-    return db.prepare(`SELECT DISTINCT r.public_model AS id FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
-      WHERE r.enabled=1 AND u.enabled=1
-      ORDER BY id`).all().map((row) => row.id);
+  publicModelRoutes(modelId = null) {
+    // Start from enabled routes, not discovery: unpublished IDs must stay internal.
+    return db.prepare(`SELECT r.public_model AS id, d.effort_metadata
+      FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
+      LEFT JOIN discovered_models d ON d.upstream_id=r.upstream_id AND d.model_id=r.upstream_model
+      WHERE r.enabled=1 AND u.enabled=1 ${modelId === null ? '' : 'AND r.public_model=?'}`)
+      .all(...(modelId === null ? [] : [modelId]));
   },
   hasPublicModel(modelId) {
     return Boolean(db.prepare(`SELECT 1 FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id
@@ -405,11 +470,11 @@ export const store = {
     pendingTouches.set(id, Date.now());
     scheduleFlush();
   },
-  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, inputTokens = 0, outputTokens = 0 }) {
+  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, firstOutputMs = null, inputTokens = 0, outputTokens = 0 }) {
     if (typeof requestId !== 'string') return;
     const text = (value) => typeof value === 'string' ? value : null;
     const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), count(status), count(durationMs), count(inputTokens), count(outputTokens), Date.now()]);
+    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), count(status), count(durationMs), count(inputTokens), count(outputTokens), Date.now(), Number.isSafeInteger(firstOutputMs) && firstOutputMs >= 0 ? firstOutputMs : null]);
     scheduleFlush();
   },
   flushPending() { flushPending(); },
@@ -423,6 +488,7 @@ export const store = {
         SELECT id FROM request_logs WHERE created_at < ? ORDER BY created_at LIMIT ?
       )`).run(cutoff, batchSize);
       db.exec('COMMIT');
+      if (result.changes) logSnapshot = null;
       return result.changes;
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
@@ -442,28 +508,23 @@ export const store = {
       args = [search];
     }
     const total = db.prepare(`SELECT COUNT(*) AS total FROM request_logs ${where}`).get(...args).total;
-    const data = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at
+    const data = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, first_output_ms, input_tokens, output_tokens, created_at
       FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, pageSize, (page - 1) * pageSize);
     return { data, total, page, page_size: pageSize };
   },
-  getOverview() {
-    // Read request logs once for all 24-hour metrics rather than repeating range scans.
-    flushPending();
-    const now = Date.now();
-    const cutoff = now - 86400000;
-    const counts = db.prepare(`SELECT
+  getCounts() {
+    return db.prepare(`SELECT
       (SELECT COUNT(*) FROM upstreams) AS upstreams_total,
       (SELECT COUNT(*) FROM upstreams WHERE enabled=1) AS upstreams_enabled,
       (SELECT COUNT(DISTINCT public_model) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS models_total,
       (SELECT COUNT(*) FROM model_routes r JOIN upstreams u ON u.id=r.upstream_id WHERE r.enabled=1 AND u.enabled=1) AS routes_enabled,
       (SELECT COUNT(*) FROM api_keys WHERE enabled=1) AS keys_enabled`).get();
-    const aggregates = db.prepare(`SELECT CAST(created_at / 3600000 AS INTEGER) * 3600000 AS hour,
-      upstream_name, public_model,
-      CASE WHEN status < 400 THEN 'success' WHEN status < 500 THEN 'client_error' ELSE 'upstream_error' END AS category,
-      COUNT(*) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
-      SUM(duration_ms) AS duration_total
-      FROM request_logs WHERE created_at >= ?
-      GROUP BY hour, upstream_name, public_model, category`).all(cutoff);
+  },
+  getOverview({ includeRecent = true } = {}) {
+    flushPending();
+    const now = Date.now();
+    const counts = this.getCounts();
+    const aggregates = logAggregates(now);
     const statusCounts = new Map();
     const providers = new Map();
     const models = new Map();
@@ -489,19 +550,19 @@ export const store = {
       if (row.category !== 'success') hour.errors += requests;
       hours.set(row.hour, hour);
     }
-    const byStatus = [...statusCounts].map(([category, requests]) => ({ category, requests }));
-    const byProvider = [...providers.values()].sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
-    const byModel = [...models.values()].sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
+    const byStatus = [...statusCounts].filter(([, requests]) => requests > 0).map(([category, requests]) => ({ category, requests }));
+    const byProvider = [...providers.values()].filter(row => row.requests > 0).sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
+    const byModel = [...models.values()].filter(row => row.requests > 0).sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
     const firstHour = Math.floor(now / 3600000) * 3600000 - 23 * 3600000;
     const hourly = Array.from({ length: 24 }, (_, index) => hours.get(firstHour + index * 3600000) ?? { hour: firstHour + index * 3600000, requests: 0, errors: 0 });
-    const recent = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms,
-      input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all();
+    const recent = includeRecent ? db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, first_output_ms,
+      input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all() : undefined;
     const upstreamsPreview = db.prepare(`SELECT u.id, u.name, u.base_url, u.enabled,
       COUNT(CASE WHEN r.enabled=1 AND u.enabled=1 THEN 1 END) AS effective_routes
       FROM upstreams u LEFT JOIN model_routes r ON r.upstream_id=u.id
       GROUP BY u.id ORDER BY u.created_at DESC, u.id LIMIT 5`).all().map((row) => ({ ...row, enabled: Boolean(row.enabled), effective_routes: Number(row.effective_routes) }));
     return { ...counts, upstreams_preview: upstreamsPreview, requests_24h: requests24h, input_tokens_24h: inputTokens24h, output_tokens_24h: outputTokens24h,
-      average_ms: requests24h ? Math.round(durationTotal / requests24h) : 0, hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, recent };
+      average_ms: requests24h ? Math.round(durationTotal / requests24h) : 0, hourly, by_status: byStatus, by_provider: byProvider, by_model: byModel, ...(includeRecent ? { recent } : {}) };
   }
 };
 

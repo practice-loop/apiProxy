@@ -45,3 +45,15 @@ test('protocol SSE readers require terminal events and surface in-band errors', 
     for await (const _frame of readProtocolSse(chunks(['data: {"error":{"message":"bad"}}\n\n']), 'openai')) { /* consume */ }
   }, /bad/);
 });
+
+test('frame limit counts UTF-8 content but not a split delimiter, including bare CR', async () => {
+  for (const separator of ['\r\n\r\n', '\n\n', '\r\r', '\r\n\n', '\n\r\n']) {
+    const input = Buffer.from(`中文${separator}✅${separator}`);
+    const output = [];
+    for await (const frame of readSseFrames(Array.from(input, b => Buffer.from([b])), 6)) output.push(frame);
+    assert.deepEqual(output, ['中文', '✅']);
+  }
+  await assert.rejects(async () => {
+    for await (const frame of readSseFrames(chunks(['中文', 'a\n\n']), 6)) assert.fail(frame);
+  }, /exceeded 6 bytes/);
+});

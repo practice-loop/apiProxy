@@ -7,19 +7,25 @@ export const PRIVACY_ACTIONS = ['mask', 'hash', 'redact'];
 // Only user-authored content is scrubbed. Protocol identifiers, schemas, signed
 // thinking blocks and media sources must remain byte-stable.
 export function redactRequest(payload, config = { enabled: true, action: 'mask', builtin: true }, masterKey = 'relay-privacy') {
+  const engine = getEngine(config, masterKey);
+  const blocked = new Set();
   let changes = 0;
   const scrub = (value) => {
-    const result = redactDeep(value, config, masterKey);
+    const result = scrubValue(value, engine);
+    for (const id of result.blocked) blocked.add(id);
     changes += result.changes;
     return result.value;
   };
   const walk = (node, content = false) => {
     if (typeof node === 'string') {
-      try {
-        const parsed = JSON.parse(node);
-        if (content && parsed && typeof parsed === 'object') return JSON.stringify(scrub(parsed));
-      } catch { /* Plain text content. */ }
-      return content ? scrub(node) : node;
+      if (!content) return node;
+      // Only a JSON container can carry nested structured fields.
+      if (/^[\x20\t\r\n]*[\[{]/.test(node)) {
+        let parsed;
+        try { parsed = JSON.parse(node); } catch { /* Ordinary text starting with [ or {. */ }
+        if (parsed) return JSON.stringify(scrub(parsed));
+      }
+      return scrub(node);
     }
     if (Array.isArray(node)) return node.map((item) => walk(item, content));
     if (!node || typeof node !== 'object') return node;
@@ -34,7 +40,7 @@ export function redactRequest(payload, config = { enabled: true, action: 'mask',
     }
     return copy;
   };
-  return { value: walk(payload), changes, blocked: [] };
+  return { value: walk(payload), changes, blocked: [...blocked] };
 }
 export const PRIVACY_RULE_IDS = ['private_key', 'api_key', 'jwt', 'id_card', 'phone', 'email', 'bank_card', 'ipv4', 'password_field'];
 
@@ -149,15 +155,16 @@ export function normalizePrivacyConfig(raw) {
 
 const engineCache = new Map();
 
-export function redactDeep(value, config, masterKey = 'relay-privacy') {
+function getEngine(config, masterKey) {
   const cacheKey = JSON.stringify(config) + '|' + masterKey;
   let scrub = engineCache.get(cacheKey);
   if (!scrub) {
     if (engineCache.size > 64) engineCache.clear();
-    const allowItems = (config.allowlist ?? []).filter(Boolean);
+    const allowItems = (config.allowlist ?? []).filter(Boolean).map(item => new RegExp(escapeLiteral(item), 'gi'));
     const literalRules = (config.literals ?? []).map((text) => ({ id: 'literal', re: new RegExp(escapeLiteral(text), 'gi') }));
     const patternRules = (config.patterns ?? []).map((source) => ({ id: 'custom', re: new RegExp(source, 'g') }));
     const builtinRules = config.builtin === false ? [] : BUILTIN_RULES;
+    const rules = [...builtinRules, ...patternRules];
     const hardBlock = new Set(config.block_classes ?? []);
     const hmac = (text) => createHmac('sha256', masterKey).update(text).digest('hex').slice(0, 12);
     const action = config.action ?? 'mask';
@@ -167,7 +174,7 @@ export function redactDeep(value, config, masterKey = 'relay-privacy') {
       let out = text;
       const holes = [];
       for (const item of allowItems) {
-        out = out.replace(new RegExp(escapeLiteral(item), 'gi'), (match) => { holes.push(match); return `\u0000A${holes.length - 1}\u0000`; });
+        out = out.replace(item, (match) => { holes.push(match); return `\u0000A${holes.length - 1}\u0000`; });
       }
       const restore = (value) => holes.length ? value.replace(/\u0000A(\d+)\u0000/g, (_, index) => holes[Number(index)]) : value;
       const isUrl = /^(?:https?:)?\/\//i.test(text.trim());
@@ -183,15 +190,26 @@ export function redactDeep(value, config, masterKey = 'relay-privacy') {
         });
       };
       for (const rule of literalRules) apply('literal', rule.re);
-      const rules = [...builtinRules, ...patternRules];
       for (const rule of rules) {
         if (isUrl && !['private_key', 'api_key', 'jwt', 'password_field', 'email'].includes(rule.id)) continue;
+        if (rule.id === 'email' && !out.includes('@')) continue;
+        if (rule.id === 'private_key' && !out.includes('-----BEGIN ')) continue;
+        if (rule.id === 'jwt' && !out.includes('eyJ')) continue;
+        if (rule.id === 'password_field' && !out.includes('"')) continue;
         apply(rule.id, rule.re, rule.luhn ? luhnValid : null);
       }
       return restore(out);
     };
     engineCache.set(cacheKey, scrub);
   }
+  return scrub;
+}
+
+export function redactDeep(value, config, masterKey = 'relay-privacy') {
+  return scrubValue(value, getEngine(config, masterKey));
+}
+
+function scrubValue(value, scrub) {
   const state = { changes: 0, counters: new Map(), blocked: new Set() };
   const walk = (node) => {
     if (typeof node === 'string') return scrub(node, state);

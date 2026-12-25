@@ -182,7 +182,7 @@ export function buildUpstreamHeaders({ fingerprint, protocol, apiKey, inbound, a
   const merged = { ...base, ...identity };
   if (accept && (!merged.accept || !/text\/event-stream|json/i.test(String(merged.accept)))) merged.accept = accept;
   if (wireProtocol === 'anthropic') merged['anthropic-version'] = merged['anthropic-version'] || '2023-06-01';
-  if (!merged['user-agent']) merged['user-agent'] = PROFILES.codex.headers['user-agent'];
+  if (name !== 'node' && !merged['user-agent']) merged['user-agent'] = PROFILES.codex.headers['user-agent'];
   if (extraHeaders && typeof extraHeaders === 'object') {
     for (const [rawName, rawValue] of Object.entries(extraHeaders)) {
       const headerName = String(rawName).trim().toLowerCase();

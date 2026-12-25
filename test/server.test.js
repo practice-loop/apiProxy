@@ -196,6 +196,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(adminHtml, /Relay 控制台/);
   assert.match(adminHtml, /color-scheme" content="light/);
   assert.match(adminHtml, /theme\.css/);
+  const loginForm = adminHtml.match(/<form\b[^>]*id="auth-form"[^>]*>[\s\S]*?<\/form>/)?.[0];
+  assert.ok(loginForm);
+  assert.doesNotMatch(loginForm, /123456|(?:初始|默认)(?:账户|账号|密码)/);
+  assert.doesNotMatch(loginForm, /<input\b[^>]*\svalue\s*=|placeholder=["']admin["']/i);
   const theme = await fetch(`${gatewayUrl}/admin/theme.css`);
   assert.equal(theme.status, 200);
   assert.match(theme.headers.get('content-type'), /text\/css/);
@@ -211,6 +215,8 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.match(adminScript.headers.get('content-type'), /javascript/);
   assert.equal(adminScript.headers.get('cache-control'), 'no-store');
   const adminScriptBody = await adminScript.text();
+  assert.doesNotMatch(adminScriptBody, /state\.token = password|setItem\('relayAdminToken'/);
+  assert.match(adminHtml, /id="logout-btn"/);
   assert.match(adminScriptBody, /REFRESH_INTERVAL_MS = 15000/);
   assert.match(adminScriptBody, /自动识别并补齐末尾 \/v1/);
   assert.equal((await fetch(`${gatewayUrl}/admin/api/overview`)).status, 401);
@@ -264,6 +270,10 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const storedModels = await adminFetch(gatewayUrl, adminKey, `/upstreams/${encodeURIComponent(openaiChannel.id)}/models`);
   assert.equal((await storedModels.json()).data.length, 2);
 
+  for (const body of ['{', '{"models":[]}', '{"models":"invalid"}', '{"models":["a",""]}']) {
+    const invalid = await adminFetch(gatewayUrl, adminKey, `/upstreams/${openaiChannel.id}/import`, { method: 'POST', body });
+    assert.equal(invalid.status, 400);
+  }
   const imported = await adminFetch(gatewayUrl, adminKey, `/upstreams/${encodeURIComponent(openaiChannel.id)}/import`, { method: 'POST', body: '{}' });
   assert.equal(imported.status, 200);
   const importResult = await imported.json();

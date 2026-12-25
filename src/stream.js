@@ -1,5 +1,5 @@
 // SSE writers: consume a normalized chat-chunk event stream and emit Anthropic or OpenAI Responses events.
-import { parseSseFrames, sseFrameData, parseResponsesSse, anthropicChatUsage } from './protocol.js';
+import { anthropicChatUsage } from './protocol.js';
 import { readProtocolSseBatches } from './sse.js';
 
 export async function writeWithBackpressure(res, chunk) {
@@ -36,10 +36,10 @@ export function sseHeaders() {
 // Normalize any supported upstream stream into chat-style deltas.
 export async function pumpUpstream(upstream, protocol, handlers) {
   if (!upstream.body) return { status: 502, usage: null };
-  let buffer = '';
   let usage = null;
   let anthropicUsage = {};
   const functionCallKeys = new Map();
+  let textSent = false;
   const emitChatFrame = async (payload) => {
     const choice = payload?.choices?.[0] ?? {};
     const delta = choice.delta ?? {};
@@ -49,91 +49,72 @@ export async function pumpUpstream(upstream, protocol, handlers) {
     await handlers.onDelta?.(delta);
     if (choice.finish_reason) await handlers.onFinishReason?.(choice.finish_reason);
   };
-  const consume = async (input) => {
-    if (!input) return;
-    if (protocol === 'openai') {
-      buffer += input;
-      const parsed = parseSseFrames(buffer);
-      buffer = parsed.rest;
-      for (const frame of parsed.frames) {
-        const data = sseFrameData(frame);
-        if (!data || data === '[DONE]') continue;
-        let payload;
-        try { payload = JSON.parse(data); } catch { continue; }
-        await emitChatFrame(payload);
-      }
-      return;
-    }
+  const consume = async ({ payload: event, type }) => {
+    if (!event) return;
+    if (protocol === 'openai') return emitChatFrame(event);
     if (protocol === 'responses') {
-      buffer += input;
-      const parsed = parseResponsesSse(buffer);
-      buffer = parsed.rest;
-      for (const event of parsed.events) {
-        if (event.type === 'malformed_upstream_event') throw new Error('Malformed event in upstream Responses SSE');
-        if (event.type === 'response.output_text.delta') await handlers.onDelta?.({ content: event.delta ?? '' });
-        else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') await handlers.onReasoning?.(event.delta ?? '');
-        else if (event.type === 'response.refusal.delta') await handlers.onDelta?.({ refusal: event.delta ?? '' });
-        else if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
-          functionCallKeys.set(event.item.id, event.item.call_id);
-          functionCallKeys.set(event.item.call_id, event.item.call_id);
-          await handlers.onToolStart?.(event.item.call_id, event.item.call_id, event.item.name ?? '');
-        } else if (event.type === 'response.function_call_arguments.delta') {
-          await handlers.onToolArgs?.(functionCallKeys.get(event.item_id) ?? event.item_id, event.delta ?? '');
-        } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
-          const response = event.response ?? {};
-          usage = anthropicChatUsage(response.usage ?? {});
-          const calls = (response.output ?? []).filter((item) => item.type === 'function_call');
-          const reason = response.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : calls.length ? 'tool_calls' : 'stop';
-          for (const call of calls) await handlers.onToolFinal?.(call.call_id, call.name, call.arguments ?? '{}');
-          await handlers.onFinishReason?.(reason);
-        } else if (event.type === 'response.failed' || event.type === 'error') {
-          throw new Error(event.error?.message ?? 'Responses stream failed');
-        }
+      if (type === 'response.output_text.delta') {
+        if (event.delta) textSent = true;
+        await handlers.onDelta?.({ content: event.delta ?? '' });
       }
+      else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') await handlers.onReasoning?.(event.delta ?? '');
+      else if (type === 'response.refusal.delta') await handlers.onDelta?.({ refusal: event.delta ?? '' });
+      else if (type === 'response.output_item.added' && event.item?.type === 'function_call') {
+        functionCallKeys.set(event.item.id, event.item.call_id);
+        functionCallKeys.set(event.item.call_id, event.item.call_id);
+        await handlers.onToolStart?.(event.item.call_id, event.item.call_id, event.item.name ?? '');
+      } else if (type === 'response.function_call_arguments.delta') {
+        await handlers.onToolArgs?.(functionCallKeys.get(event.item_id) ?? event.item_id, event.delta ?? '');
+      } else if (type === 'response.completed' || type === 'response.incomplete') {
+        const response = event.response ?? {};
+        usage = anthropicChatUsage(response.usage ?? {});
+        if (!textSent) {
+          for (const item of response.output ?? []) if (item.type === 'message') {
+            for (const part of item.content ?? []) if (part.type === 'output_text' && part.text) await handlers.onDelta?.({ content: part.text });
+          }
+        }
+        const calls = (response.output ?? []).filter((item) => item.type === 'function_call');
+        const reason = response.status === 'incomplete' ? (response.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length') : calls.length ? 'tool_calls' : 'stop';
+        for (const call of calls) await handlers.onToolFinal?.(call.call_id, call.name, call.arguments ?? '{}');
+        await handlers.onFinishReason?.(reason);
+      } else if (type === 'response.failed' || type === 'error') {
+        throw new Error(event.error?.message ?? 'Responses stream failed');
+      }
+
       return;
     }
-    buffer += input;
-    const parsed = parseSseFrames(buffer);
-    buffer = parsed.rest;
-    for (const frame of parsed.frames) {
-      const data = sseFrameData(frame);
-      if (!data) continue;
-      let event;
-      try { event = JSON.parse(data); } catch { continue; }
-      switch (event.type) {
-        case 'message_start':
-          anthropicUsage = { ...anthropicUsage, ...event.message?.usage };
-          usage = anthropicChatUsage(anthropicUsage);
-          break;
-        case 'content_block_start':
-          if (event.content_block?.type === 'tool_use') await handlers.onToolStart?.(event.index ?? 0, event.content_block.id, event.content_block.name);
-          break;
-        case 'content_block_delta':
-          if (event.delta?.type === 'text_delta') await handlers.onDelta?.({ content: event.delta.text ?? '' });
-          else if (event.delta?.type === 'thinking_delta') await handlers.onReasoning?.(event.delta.thinking ?? '');
-          else if (event.delta?.type === 'input_json_delta') await handlers.onToolArgs?.(event.index ?? 0, event.delta.partial_json ?? '');
-          break;
-        case 'message_delta': {
-          const stop = event.delta?.stop_reason;
-          if (stop) await handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
-          anthropicUsage = { ...anthropicUsage, ...event.usage };
-          usage = anthropicChatUsage(anthropicUsage);
-          break;
-        }
-        case 'message_stop':
-          await handlers.onDone?.();
-          break;
-        case 'error':
-          throw new Error(event.error?.message ?? 'Anthropic stream failed');
-        default:
-          break;
+    switch (type) {
+      case 'message_start':
+        anthropicUsage = { ...anthropicUsage, ...event.message?.usage };
+        usage = anthropicChatUsage(anthropicUsage);
+        break;
+      case 'content_block_start':
+        if (event.content_block?.type === 'tool_use') await handlers.onToolStart?.(event.index ?? 0, event.content_block.id, event.content_block.name);
+        break;
+      case 'content_block_delta':
+        if (event.delta?.type === 'text_delta') await handlers.onDelta?.({ content: event.delta.text ?? '' });
+        else if (event.delta?.type === 'thinking_delta') await handlers.onReasoning?.(event.delta.thinking ?? '');
+        else if (event.delta?.type === 'input_json_delta') await handlers.onToolArgs?.(event.index ?? 0, event.delta.partial_json ?? '');
+        break;
+      case 'message_delta': {
+        const stop = event.delta?.stop_reason;
+        if (stop) await handlers.onFinishReason?.(stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'refusal' ? 'content_filter' : 'stop');
+        anthropicUsage = { ...anthropicUsage, ...event.usage };
+        usage = anthropicChatUsage(anthropicUsage);
+        break;
       }
+      case 'message_stop':
+        await handlers.onDone?.();
+        break;
+      case 'error':
+        throw new Error(event.error?.message ?? 'Anthropic stream failed');
+      default:
+        break;
     }
   };
   try {
-    for await (const frames of readProtocolSseBatches(upstream.body, protocol)) for (const frame of frames) {
-      if (protocol === 'openai' && frame.data === '[DONE]') continue;
-      await consume(`data: ${frame.data}\n\n`);
+    for await (const frames of readProtocolSseBatches(upstream.body, protocol, upstream.onFirstOutput)) for (const frame of frames) {
+      await consume(frame);
     }
     return { status: 200, usage };
   } catch (error) {

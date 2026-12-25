@@ -1,6 +1,13 @@
 export class UnsupportedFeatureError extends Error {
   constructor(feature) { super(`Unsupported feature: ${feature}`); this.name = 'UnsupportedFeatureError'; this.feature = feature; }
 }
+// One table for both directions: a gateway-generated budget must round-trip.
+const thinkingBudgets = Object.freeze({ low: 1024, medium: 4096, high: 8192 });
+export function effortForBudget(tokens) {
+  if (!Number.isInteger(tokens) || tokens < 1) throw new UnsupportedFeatureError('thinking.budget_tokens must be a positive integer');
+  return tokens >= thinkingBudgets.high ? 'high' : tokens >= thinkingBudgets.medium ? 'medium' : 'low';
+}
+
 function mapContent(content, role) {
   if (typeof content === 'string' || content == null) return content ?? '';
   if (!Array.isArray(content)) throw new UnsupportedFeatureError('message content format');
@@ -67,8 +74,8 @@ export function chatRequestToResponses(body) {
   const wantsReasoning = body.reasoning_effort !== undefined || (typeof body.reasoning === 'object' && body.reasoning !== null && !Array.isArray(body.reasoning));
   if (body.reasoning_effort !== undefined) request.reasoning = { ...(typeof body.reasoning === 'object' && body.reasoning ? body.reasoning : {}), effort: body.reasoning_effort };
   else if (typeof body.reasoning === 'object' && body.reasoning !== null && !Array.isArray(body.reasoning)) request.reasoning = { ...body.reasoning };
-  // 上游默认只回加密 reasoning、不回可读摘要；不显式要 summary 就等于把思考链吞掉。
-  if (wantsReasoning) request.reasoning.summary = request.reasoning.summary ?? 'auto';
+  // Ask for a summary only when reasoning is active and the caller did not specify one.
+  if (wantsReasoning && request.reasoning.effort !== 'none' && request.reasoning.summary === undefined) request.reasoning.summary = 'auto';
   const tools = mapTools(body.tools); if (tools) request.tools = tools;
   if (body.tool_choice !== undefined) request.tool_choice = mapToolChoice(body.tool_choice);
   if (body.parallel_tool_calls !== undefined) request.parallel_tool_calls = body.parallel_tool_calls;
@@ -171,22 +178,32 @@ export function chatRequestToAnthropic(body) {
   const requestedMaxTokens = body.max_completion_tokens ?? body.max_tokens ?? body.max_output_tokens;
   let maxTokens = requestedMaxTokens ?? 1024;
   if (!Number.isInteger(maxTokens) || maxTokens < 1) throw new UnsupportedFeatureError('max_tokens must be a positive integer');
-  let budget = null;
-  const reasoningEffort = body.reasoning_effort ?? (typeof body.reasoning === 'object' && body.reasoning ? body.reasoning.effort : undefined);
-  if (typeof body.thinking === 'object' && body.thinking !== null) budget = Number.isInteger(body.thinking.budget_tokens) ? body.thinking.budget_tokens : null;
-  else if (typeof body.thinking === 'string' && body.thinking === 'enabled') budget = 4096;
-  if (reasoningEffort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)) throw new UnsupportedFeatureError(`Anthropic output_config.effort does not support '${reasoningEffort}'`);
-  if (!budget && reasoningEffort === 'low') budget = 1024;
-  else if (!budget && reasoningEffort === 'medium') budget = 4096;
-  else if (!budget && reasoningEffort === 'high') budget = 8192;
+  const reasoningEffort = body.reasoning_effort ?? body.reasoning?.effort;
+  const mode = typeof body.thinking === 'string' ? body.thinking : body.thinking?.type;
+  const adaptive = mode === 'adaptive';
+  const disabled = mode === 'disabled';
+  const explicitBudget = body.thinking?.budget_tokens;
+  if (mode !== undefined && !['enabled', 'adaptive', 'disabled'].includes(mode)) throw new UnsupportedFeatureError('thinking.type');
+  if ((adaptive || disabled) && explicitBudget !== undefined) throw new UnsupportedFeatureError(`thinking.type=${mode} conflicts with budget_tokens`);
+  if (disabled && reasoningEffort !== undefined && reasoningEffort !== 'none') throw new UnsupportedFeatureError('thinking.type=disabled conflicts with reasoning effort');
+  if (!disabled && reasoningEffort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)) throw new UnsupportedFeatureError(`Anthropic output_config.effort does not support '${reasoningEffort}'`);
+  let budget;
+  if (!adaptive && !disabled) {
+    if (explicitBudget !== undefined && (!Number.isInteger(explicitBudget) || explicitBudget < thinkingBudgets.low)) throw new UnsupportedFeatureError('thinking.budget_tokens must be an integer of at least 1024');
+    budget = explicitBudget ?? thinkingBudgets[reasoningEffort] ?? (mode === 'enabled' ? thinkingBudgets.medium : undefined);
+  }
   if (budget && requestedMaxTokens !== undefined && budget >= maxTokens) throw new UnsupportedFeatureError('reasoning budget must be smaller than the explicit max_tokens limit');
   if (budget && requestedMaxTokens === undefined) maxTokens = Math.max(maxTokens, budget + 1);
   const request = { model: body.model, max_tokens: maxTokens, messages, stream: Boolean(body.stream) };
-  if (budget) request.thinking = { type: 'enabled', budget_tokens: budget, ...(typeof body.thinking === 'object' && body.thinking?.display ? { display: body.thinking.display } : {}) };
+  if (disabled) request.thinking = { type: 'disabled' };
+  else if (adaptive || budget) {
+    request.thinking = adaptive ? { type: 'adaptive' } : { type: 'enabled', budget_tokens: budget };
+    if (body.thinking?.display !== undefined) request.thinking.display = body.thinking.display;
+  }
   const outputConfig = body.output_config && typeof body.output_config === 'object' && !Array.isArray(body.output_config) ? structuredClone(body.output_config) : {};
   if (body.response_format?.type === 'json_object' && outputConfig.format !== undefined) throw new UnsupportedFeatureError('Conflicting Anthropic output_config.format and Chat response_format');
   if (body.response_format?.type === 'json_object') outputConfig.format = { type: 'json_schema', schema: { type: 'object' } };
-  if (reasoningEffort === 'xhigh' || reasoningEffort === 'max') outputConfig.effort = reasoningEffort;
+  if (!disabled && reasoningEffort !== undefined && (adaptive || outputConfig.effort !== undefined || reasoningEffort === 'xhigh' || reasoningEffort === 'max')) outputConfig.effort = reasoningEffort;
   if (Object.keys(outputConfig).length) request.output_config = outputConfig;
   if (system.length) request.system = system.join('\n\n');
   if (body.temperature !== undefined) request.temperature = body.temperature;

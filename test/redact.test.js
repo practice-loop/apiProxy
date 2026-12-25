@@ -154,3 +154,21 @@ test('URL query string still masks API keys and JWTs', () => {
   assert.ok(!out.value.url.includes('eyJhbGciOiJIUzI1NiJ9'));
   assert.ok(!out.value.url.includes('person@example.com'));
 });
+
+test('request scrubber preserves structural fields and collects hard blocks across turns', () => {
+  const payload = { model: '13812345678', messages: [
+    { role: 'user', content: '13812345678' },
+    { role: 'assistant', tool_calls: [{ id: '13812345678', function: { name: 'call', arguments: ' \n {"email":"u@test.com","phones":["13812345678"]}' } }] },
+    { role: 'tool', content: '[not JSON] 13812345678' }
+  ] };
+  const original = structuredClone(payload);
+  const result = redactRequest(payload, { ...MASK, block_classes: ['email'] });
+  assert.deepEqual(result.blocked, ['email']);
+  assert.equal(result.value.model, payload.model);
+  assert.equal(result.value.messages[0].content, '138****5678');
+  const call = result.value.messages[1].tool_calls[0];
+  assert.equal(call.id, '13812345678');
+  assert.deepEqual(JSON.parse(call.function.arguments).phones, ['138****5678']);
+  assert.equal(result.value.messages[2].content, '[not JSON] 138****5678');
+  assert.deepEqual(payload, original);
+});

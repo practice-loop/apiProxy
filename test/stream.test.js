@@ -159,3 +159,35 @@ test('Anthropic writer assigns a fresh index when text precedes a tool call', as
   const starts = eventsFor(res).filter((event) => event.type === 'content_block_start');
   assert.deepEqual(starts.map((event) => event.index), [0, 1]);
 });
+
+test('multiline final-only text and tool arguments survive split UTF-8 and emit one first output', async () => {
+  const terminal = { type: 'response.completed', response: { status: 'completed', output: [
+    { type: 'message', content: [{ type: 'output_text', text: '北京' }] },
+    { type: 'function_call', call_id: 'c1', name: 'test', arguments: '{"city":"北京"}' }
+  ] } };
+  const buffer = Buffer.from(JSON.stringify(terminal, null, 2).split('\n').map(line => `data: ${line}`).join('\n') + '\n\n');
+  const events = [];
+  const body = [Buffer.from('data: {"type":"response.reasoning_text.delta","delta":"plan"}\n\n'), ...Array.from(buffer, byte => Buffer.from([byte]))];
+  const result = await pumpUpstream({ body, onFirstOutput: () => events.push('first') }, 'responses', {
+    onReasoning: () => events.push('thinking'), onToolFinal: (...args) => events.push(args), onDelta: delta => events.push(delta.content)
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(events, ['thinking', 'first', '北京', ['c1', 'test', '{"city":"北京"}']]);
+});
+
+test('empty, malformed and inconsistent Responses terminal frames are not successes', async () => {
+  for (const data of ['', '{', '{"response":{"status":"failed"}}', '{}']) {
+    const body = [Buffer.from(`event: response.completed\ndata: ${data}\n\n`)];
+    const result = await pumpUpstream({ body }, 'responses', {});
+    assert.equal(result.status, 502);
+  }
+});
+
+test('a later error in the same SSE packet keeps preceding content and usage', async () => {
+  const body = [Buffer.from('data: {"choices":[{"delta":{"content":"before"}}],"usage":{"prompt_tokens":4}}\n\ndata: {"error":{"message":"failed"}}\n\n')];
+  const events = [];
+  const result = await pumpUpstream({ body }, 'openai', { onDelta: delta => events.push(delta.content) });
+  assert.deepEqual(events, ['before']);
+  assert.equal(result.usage.prompt_tokens, 4);
+  assert.equal(result.status, 502);
+});

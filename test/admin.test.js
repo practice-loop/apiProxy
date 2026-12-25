@@ -10,12 +10,14 @@ import { join } from 'node:path';
 test('admin password survives restart, lists paginate, route batches and channel switches affect access', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-admin-'));
   const upstreamBodies = [];
+  const upstreamRequests = [];
   const upstream = http.createServer(async (req, res) => {
     const bytes = [];
     for await (const chunk of req) bytes.push(chunk);
     const body = bytes.length ? JSON.parse(Buffer.concat(bytes)) : {};
     res.setHeader('content-type', 'application/json');
     if (req.method === 'GET') return res.end(JSON.stringify({ data: [] }));
+    upstreamRequests.push({ path: req.url, headers: req.headers });
     upstreamBodies.push(body);
     if (req.url.endsWith('/messages')) return res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 2 } }));
     if (req.url.endsWith('/responses')) return res.end(JSON.stringify({ id: 'resp_1', object: 'response', status: 'completed', model: body.model, output: [], usage: { input_tokens: 3, output_tokens: 2 } }));
@@ -44,7 +46,26 @@ test('admin password survives restart, lists paginate, route batches and channel
   await start();
   let password = 'abcdef';
   const admin = (path, method = 'GET', body) => fetch(`${base}/admin/api${path}`, { method, headers: { authorization: `Bearer ${password}`, 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  const proxy = (path, body) => fetch(`${base}/v1${path}`, { method: 'POST', headers: { authorization: 'Bearer admin-test-proxy-key', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const proxy = (path, body) => fetch(`${base}/v1${path}`, { method: 'POST', headers: { authorization: 'Bearer admin-test-proxy-key', 'content-type': 'application/json', 'user-agent': 'relay-test-client/1.0' }, body: JSON.stringify(body) });
+  const login = async () => {
+    const result = await admin('/login', 'POST', { username: 'admin', password, session: true });
+    assert.equal(result.status, 200);
+    const session = await result.json();
+    assert.match(session.token, /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(session.expires_at > Date.now() && session.expires_at <= Date.now() + 1800000);
+    return session.token;
+  };
+  const withSession = (token, path = '/counts', method = 'GET') => fetch(`${base}/admin/api${path}`, {
+    method, headers: { authorization: `Session ${token}` }
+  });
+  assert.deepEqual(await (await admin('/login', 'POST', { username: 'admin', password })).json(), { username: 'admin', authenticated: true });
+  const first = await login();
+  const second = await login();
+  assert.notEqual(first, second);
+  assert.equal((await withSession(first)).status, 200);
+  assert.equal((await withSession(first, '/logout', 'POST')).status, 200);
+  assert.equal((await withSession(first)).status, 401);
+  assert.equal((await withSession(second)).status, 200);
   const response = await admin('/upstreams', 'POST', { name: 'test', protocol: 'openai', base_url: `http://127.0.0.1:${upstream.address().port}/v1`, api_key: 'provider-secret', privacy_enabled: true });
   assert.equal(response.status, 201);
   const channel = await response.json();
@@ -74,6 +95,22 @@ test('admin password survives restart, lists paginate, route batches and channel
   assert.equal((await admin(`/upstreams/${channel.id}`, 'PUT', { ...channel, privacy_enabled: false })).status, 200);
   assert.equal((await proxy('/chat/completions', user)).status, 200);
   assert.equal(upstreamBodies.at(-1).messages[0].content, 'phone 13812345678');
+  const setProfile = async (fingerprint, extra_headers = null) => {
+    const saved = await admin(`/upstreams/${channel.id}`, 'PUT', { ...channel, fingerprint, extra_headers });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).fingerprint, fingerprint);
+  };
+  await setProfile('node');
+  assert.equal((await proxy('/chat/completions', user)).status, 200);
+  assert.equal(upstreamRequests.at(-1).path, '/v1/chat/completions');
+  assert.equal(upstreamRequests.at(-1).headers['user-agent'], undefined);
+  assert.equal(upstreamRequests.at(-1).headers.authorization, 'Bearer provider-secret');
+  await setProfile('node', { 'User-Agent': 'local-relay/1.0' });
+  assert.equal((await proxy('/chat/completions', user)).status, 200);
+  assert.equal(upstreamRequests.at(-1).headers['user-agent'], 'local-relay/1.0');
+  await setProfile('auto');
+  assert.equal((await proxy('/chat/completions', user)).status, 200);
+  assert.equal(upstreamRequests.at(-1).headers['user-agent'], 'relay-test-client/1.0');
   assert.equal((await admin(`/upstreams/${channel.id}/enabled`, 'PATCH', { enabled: false })).status, 200);
   assert.equal((await proxy('/chat/completions', user)).status, 403);
   assert.equal((await admin(`/upstreams/${channel.id}/enabled`, 'PATCH', { enabled: true })).status, 200);
@@ -84,6 +121,13 @@ test('admin password survives restart, lists paginate, route batches and channel
   const logs = await (await admin('/requests?page=1&page_size=2')).json();
   assert.equal(logs.data.length, 2); assert.ok(logs.total >= 5);
   const stats = await (await admin('/overview')).json();
+  const compact = await (await withSession(second, '/overview?recent=0')).json();
+  const { recent, ...overview } = stats;
+  assert.equal(recent.length, logs.total);
+  assert.deepEqual(compact, overview);
+  const counters = await (await withSession(second)).json();
+  assert.equal(counters.routes_enabled, stats.routes_enabled);
+  assert.equal('recent' in counters || 'hourly' in counters, false);
   assert.equal(stats.by_status.reduce((sum, row) => sum + row.requests, 0), stats.requests_24h);
   assert.equal(stats.hourly.length, 24);
   assert.ok(stats.hourly.some((row) => row.requests > 0));
@@ -112,9 +156,12 @@ test('admin password survives restart, lists paginate, route batches and channel
   assert.equal((await admin('/settings/admin-password', 'PUT', { current_password: 'wrong', new_password: '123456' })).status, 400);
   assert.equal((await admin('/settings/admin-password', 'PUT', { current_password: password, new_password: '123456' })).status, 200);
   assert.equal((await admin('/overview')).status, 401);
+  assert.equal((await withSession(second)).status, 401);
   password = '123456';
   assert.equal((await admin('/overview')).status, 200);
+  const third = await login();
   await stop(); await start();
+  assert.equal((await withSession(third)).status, 401);
   assert.equal((await admin('/overview')).status, 200);
   const copy = await admin(`/keys/${key.id}/copy`, 'POST');
   assert.equal(copy.status, 200); assert.equal((await copy.json()).token, key.token);
