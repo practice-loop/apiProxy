@@ -29,6 +29,12 @@ function throwIfHttp2Reset(stream) {
 }
 
 function responseObject(status, headers, stream, cleanup) {
+  const markFirstByte = chunk => {
+    if (chunk.length && self.onFirstByte) {
+      self.onFirstByte();
+      self.onFirstByte = null;
+    }
+  };
   const self = {
     ok: status >= 200 && status < 300,
     status,
@@ -38,6 +44,7 @@ function responseObject(status, headers, stream, cleanup) {
       const chunks = []; let size = 0;
       try {
         for await (const chunk of stream) {
+          markFirstByte(chunk);
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           size += bytes.length;
           if (size > maxBytes) {
@@ -55,7 +62,7 @@ function responseObject(status, headers, stream, cleanup) {
   self.body = {
     async *[Symbol.asyncIterator]() {
       try {
-        for await (const chunk of stream) yield chunk;
+        for await (const chunk of stream) { markFirstByte(chunk); yield chunk; }
         throwIfHttp2Reset(stream);
       } finally { cleanup(); }
     }

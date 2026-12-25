@@ -8,6 +8,16 @@ const REQUEST_LOG_RETENTION_DAYS = Number(process.env.REQUEST_LOG_RETENTION_DAYS
 if (!Number.isInteger(REQUEST_LOG_RETENTION_DAYS) || REQUEST_LOG_RETENTION_DAYS < 0 || REQUEST_LOG_RETENTION_DAYS > 3650) throw new Error('REQUEST_LOG_RETENTION_DAYS must be 0–3650');
 process.umask(0o077);
 mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
+const logFields = `request_id, key_prefix, public_model, upstream_name, status, duration_ms, first_output_ms,
+  input_tokens, output_tokens, created_at, first_byte_ms, client_ip, protocol, upstream_protocol,
+  streaming, request_bytes, response_bytes, error_code`;
+const insertFields = `${logFields}, upstream_id`;
+function logResult(row) {
+  const { output_tokens, duration_ms, status } = row;
+  const rate = status >= 200 && status < 300 && output_tokens > 0 && duration_ms > 0
+    ? Number((output_tokens * 1000 / duration_ms).toFixed(2)) : null;
+  return { ...row, streaming: row.streaming == null ? null : Boolean(row.streaming), output_tokens_per_second: rate };
+}
 let pendingLogs = [];
 const pendingTouches = new Map();
 let flushTimer = null;
@@ -18,8 +28,7 @@ function flushPending() {
     const rows = pendingLogs; pendingLogs = [];
     try {
       db.exec('BEGIN');
-      const insert = db.prepare(`INSERT INTO request_logs(request_id, key_prefix, public_model, upstream_id, upstream_name, status, duration_ms, input_tokens, output_tokens, created_at, first_output_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insert = db.prepare(`INSERT INTO request_logs(${insertFields}) VALUES (${insertFields.split(',').map(() => '?').join(',')})`);
       for (const row of rows) insert.run(...row);
       db.exec('COMMIT');
     } catch (error) {
@@ -116,42 +125,45 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_discovered_models_model ON discovered_models(model_id);
 `);
-if (!db.prepare('PRAGMA table_info(request_logs)').all().some(column => column.name === 'first_output_ms')) {
-  db.exec('ALTER TABLE request_logs ADD COLUMN first_output_ms INTEGER');
+const logColumns = new Set(db.prepare('PRAGMA table_info(request_logs)').all().map(column => column.name));
+for (const [name, type] of Object.entries({
+  first_output_ms: 'INTEGER', first_byte_ms: 'INTEGER', client_ip: 'TEXT', protocol: 'TEXT', upstream_protocol: 'TEXT',
+  streaming: 'INTEGER', request_bytes: 'INTEGER', response_bytes: 'INTEGER', error_code: 'TEXT'
+})) {
+  if (!logColumns.has(name)) db.exec(`ALTER TABLE request_logs ADD COLUMN ${name} ${type}`);
 }
 if (!db.prepare('PRAGMA table_info(discovered_models)').all().some(column => column.name === 'effort_metadata')) {
   db.exec('ALTER TABLE discovered_models ADD COLUMN effort_metadata TEXT');
 }
+const searchable = ['public_model', 'upstream_name', 'request_id', 'status', 'client_ip', 'error_code', 'key_prefix'];
 let requestLogFtsAvailable = false;
 try {
-  db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(public_model, upstream_name, request_id, status, content='request_logs', content_rowid='id', tokenize='trigram')");
-  db.exec('CREATE TABLE IF NOT EXISTS request_logs_fts_state (id INTEGER PRIMARY KEY CHECK(id=1), ready INTEGER NOT NULL)');
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ai AFTER INSERT ON request_logs BEGIN
-      INSERT INTO request_logs_fts(rowid, public_model, upstream_name, request_id, status) VALUES (new.id, new.public_model, new.upstream_name, new.request_id, CAST(new.status AS TEXT));
-    END;
-    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ad AFTER DELETE ON request_logs BEGIN
-      INSERT INTO request_logs_fts(request_logs_fts, rowid, public_model, upstream_name, request_id, status) VALUES ('delete', old.id, old.public_model, old.upstream_name, old.request_id, CAST(old.status AS TEXT));
-    END;
-    CREATE TRIGGER IF NOT EXISTS request_logs_fts_au AFTER UPDATE OF public_model, upstream_name, request_id, status ON request_logs BEGIN
-      INSERT INTO request_logs_fts(request_logs_fts, rowid, public_model, upstream_name, request_id, status) VALUES ('delete', old.id, old.public_model, old.upstream_name, old.request_id, CAST(old.status AS TEXT));
-      INSERT INTO request_logs_fts(rowid, public_model, upstream_name, request_id, status) VALUES (new.id, new.public_model, new.upstream_name, new.request_id, CAST(new.status AS TEXT));
-    END;
-  `);
-  const ready = db.prepare('SELECT ready FROM request_logs_fts_state WHERE id=1').get()?.ready === 1;
-  if (!ready) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec("INSERT INTO request_logs_fts(request_logs_fts) VALUES ('rebuild')");
-      db.prepare('INSERT INTO request_logs_fts_state(id, ready) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET ready=1').run();
-      db.exec('COMMIT');
-    } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
-      throw error;
-    }
+  // Rebuild the external-content index once when the search contract changes.
+  // A failed migration must leave the old triggers and index together.
+  db.exec('BEGIN IMMEDIATE');
+  const indexed = db.prepare('PRAGMA table_info(request_logs_fts)').all().map(column => column.name);
+  const changed = indexed.join(',') !== searchable.join(',');
+  if (changed) db.exec(`DROP TRIGGER IF EXISTS request_logs_fts_ai;
+    DROP TRIGGER IF EXISTS request_logs_fts_ad;
+    DROP TRIGGER IF EXISTS request_logs_fts_au;
+    DROP TABLE IF EXISTS request_logs_fts;`);
+  const fields = searchable.join(', ');
+  const values = prefix => searchable.map(name => `${prefix}.${name}`).join(', ');
+  const add = `INSERT INTO request_logs_fts(rowid, ${fields}) VALUES (new.id, ${values('new')});`;
+  const remove = `INSERT INTO request_logs_fts(request_logs_fts, rowid, ${fields}) VALUES ('delete', old.id, ${values('old')});`;
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS request_logs_fts USING fts5(${fields}, content='request_logs', content_rowid='id', tokenize='trigram');
+    CREATE TABLE IF NOT EXISTS request_logs_fts_state (id INTEGER PRIMARY KEY CHECK(id=1), ready INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ai AFTER INSERT ON request_logs BEGIN ${add} END;
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_ad AFTER DELETE ON request_logs BEGIN ${remove} END;
+    CREATE TRIGGER IF NOT EXISTS request_logs_fts_au AFTER UPDATE OF ${fields} ON request_logs BEGIN ${remove} ${add} END;`);
+  if (changed || !db.prepare('SELECT ready FROM request_logs_fts_state WHERE id=1').get()?.ready) {
+    db.exec("INSERT INTO request_logs_fts(request_logs_fts) VALUES ('rebuild')");
+    db.exec('INSERT OR REPLACE INTO request_logs_fts_state(id, ready) VALUES (1, 1)');
   }
+  db.exec('COMMIT');
   requestLogFtsAvailable = true;
 } catch (error) {
+  try { db.exec('ROLLBACK'); } catch { /* no open transaction */ }
   console.warn(`request log FTS unavailable; using bounded-retention scan: ${error.message}`);
 }
 
@@ -470,11 +482,15 @@ export const store = {
     pendingTouches.set(id, Date.now());
     scheduleFlush();
   },
-  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, firstOutputMs = null, inputTokens = 0, outputTokens = 0 }) {
+  recordRequest({ requestId, keyPrefix, publicModel, upstreamId, upstreamName, status, durationMs, firstOutputMs,
+    inputTokens, outputTokens, firstByteMs, clientIp, protocol, upstreamProtocol, streaming, requestBytes, responseBytes, errorCode }) {
     if (typeof requestId !== 'string') return;
-    const text = (value) => typeof value === 'string' ? value : null;
-    const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
-    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamId), text(upstreamName), count(status), count(durationMs), count(inputTokens), count(outputTokens), Date.now(), Number.isSafeInteger(firstOutputMs) && firstOutputMs >= 0 ? firstOutputMs : null]);
+    const text = value => typeof value === 'string' ? value : null;
+    const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    pendingLogs.push([requestId, text(keyPrefix), text(publicModel), text(upstreamName), count(status) ?? 0,
+      count(durationMs) ?? 0, count(firstOutputMs), count(inputTokens) ?? 0, count(outputTokens) ?? 0, Date.now(),
+      count(firstByteMs), text(clientIp), text(protocol), text(upstreamProtocol), typeof streaming === 'boolean' ? Number(streaming) : null,
+      count(requestBytes), count(responseBytes), text(errorCode), text(upstreamId)]);
     scheduleFlush();
   },
   flushPending() { flushPending(); },
@@ -495,21 +511,26 @@ export const store = {
       throw error;
     }
   },
-  listRequests({ page = 1, pageSize = 20, query = '' } = {}) {
+  listRequests({ page = 1, pageSize = 20, query = '', status = '', protocol = '' } = {}) {
     flushPending();
     const search = String(query ?? '').trim().slice(0, 160);
-    let where = '';
-    let args = [];
-    if (search && requestLogFtsAvailable && search.length >= 3) {
-      where = 'WHERE id IN (SELECT rowid FROM request_logs_fts WHERE request_logs_fts MATCH ?)';
-      args = [`"${search.replaceAll('"', '""')}"`];
+    const filters = [], args = [];
+    if (search && requestLogFtsAvailable && [...search].length >= 3) {
+      filters.push('id IN (SELECT rowid FROM request_logs_fts WHERE request_logs_fts MATCH ?)');
+      args.push(`"${search.replaceAll('"', '""')}"`);
     } else if (search) {
-      where = "WHERE instr(lower(COALESCE(public_model,'') || ' ' || COALESCE(upstream_name,'') || ' ' || request_id || ' ' || status), lower(?)) > 0";
-      args = [search];
+      filters.push(`(${searchable.map(name => `instr(lower(${name}), lower(?)) > 0`).join(' OR ')})`);
+      args.push(...searchable.map(() => search));
     }
+    if (status === 'success') filters.push('status < 400');
+    if (status === 'error') filters.push('status >= 400');
+    if (status === '4xx') filters.push('status BETWEEN 400 AND 499');
+    if (status === '5xx') filters.push('status BETWEEN 500 AND 599');
+    if (protocol) { filters.push('protocol = ?'); args.push(protocol); }
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
     const total = db.prepare(`SELECT COUNT(*) AS total FROM request_logs ${where}`).get(...args).total;
-    const data = db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, first_output_ms, input_tokens, output_tokens, created_at
-      FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, pageSize, (page - 1) * pageSize);
+    const data = db.prepare(`SELECT ${logFields} FROM request_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...args, pageSize, (page - 1) * pageSize).map(logResult);
     return { data, total, page, page_size: pageSize };
   },
   getCounts() {
@@ -555,8 +576,7 @@ export const store = {
     const byModel = [...models.values()].filter(row => row.requests > 0).sort((a, b) => b.requests - a.requests || a.name.localeCompare(b.name)).slice(0, 8);
     const firstHour = Math.floor(now / 3600000) * 3600000 - 23 * 3600000;
     const hourly = Array.from({ length: 24 }, (_, index) => hours.get(firstHour + index * 3600000) ?? { hour: firstHour + index * 3600000, requests: 0, errors: 0 });
-    const recent = includeRecent ? db.prepare(`SELECT request_id, key_prefix, public_model, upstream_name, status, duration_ms, first_output_ms,
-      input_tokens, output_tokens, created_at FROM request_logs ORDER BY id DESC LIMIT 200`).all() : undefined;
+    const recent = includeRecent ? db.prepare(`SELECT ${logFields} FROM request_logs ORDER BY id DESC LIMIT 200`).all().map(logResult) : undefined;
     const upstreamsPreview = db.prepare(`SELECT u.id, u.name, u.base_url, u.enabled,
       COUNT(CASE WHEN r.enabled=1 AND u.enabled=1 THEN 1 END) AS effective_routes
       FROM upstreams u LEFT JOIN model_routes r ON r.upstream_id=u.id

@@ -118,6 +118,8 @@ test('admin password survives restart, lists paginate, route batches and channel
   const key = await (await admin('/keys', 'POST', { name: 'reusable', models: ['public-0'] })).json();
   assert.equal((await (await admin('/keys?page=1&page_size=1')).json()).data.length, 1);
   assert.equal((await (await admin('/upstreams?page=1&page_size=1')).json()).total, 1);
+  assert.equal((await admin('/requests?status=unknown')).status, 400);
+  assert.equal((await admin('/requests?protocol=unknown')).status, 400);
   const logs = await (await admin('/requests?page=1&page_size=2')).json();
   assert.equal(logs.data.length, 2); assert.ok(logs.total >= 5);
   const stats = await (await admin('/overview')).json();

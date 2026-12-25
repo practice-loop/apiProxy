@@ -36,6 +36,24 @@ test('gateway streaming terminals, timeouts and client cancellation', { timeout:
     const payload = JSON.parse(Buffer.concat(bytes));
     const { model, stream } = payload;
     received.push({ path: req.url, payload });
+    if (payload.user === 'metrics-sse') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': heartbeat\n\n');
+      await delay(65);
+      res.write('data: {"choices":[{"delta":{"content":"正文"}}]}\n\n');
+      await delay(65);
+      return res.end('data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":10}}\n\ndata: [DONE]\n\n');
+    }
+    if (payload.user === 'metrics-json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"choices":[');
+      await delay(65);
+      return res.end('],"usage":{"prompt_tokens":4,"completion_tokens":8}}');
+    }
+    if (payload.user === 'metrics-error') {
+      res.writeHead(429);
+      return res.end('{"error":{"message":"sensitive upstream text","code":"private_value"}}');
+    }
     if (stream) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const data = Buffer.from(frames(model));
@@ -54,7 +72,7 @@ test('gateway streaming terminals, timeouts and client cancellation', { timeout:
   await new Promise(resolve => allocator.close(resolve));
   const gateway = spawn(process.execPath, ['src/server.js'], { stdio: 'ignore', env: {
     ...process.env, DATABASE_PATH: join(temp, 'data.db'), MASTER_KEY: 'isolated-local-test', HOST: '127.0.0.1', PORT: new URL(base).port,
-    UPSTREAM_TIMEOUT_MS: '800', PROXY_API_KEY: 'flow-client', ADMIN_API_KEY: 'flow-admin', UPSTREAM_BASE_URL: '', UPSTREAM_API_KEY: '', MODELS: ''
+    TRUSTED_PROXIES: '127.0.0.1', UPSTREAM_TIMEOUT_MS: '800', PROXY_API_KEY: 'flow-client', ADMIN_API_KEY: 'flow-admin', UPSTREAM_BASE_URL: '', UPSTREAM_API_KEY: '', MODELS: ''
   } });
   t.after(async () => {
     if (gateway.exitCode === null) { const exit = once(gateway, 'exit'); gateway.kill(); await exit; }
@@ -92,8 +110,59 @@ test('gateway streaming terminals, timeouts and client cancellation', { timeout:
       assert.ok(Number.isInteger(record.first_output_ms) && record.first_output_ms >= 0 && record.first_output_ms <= record.duration_ms);
       assert.equal(record.input_tokens, 6);
       assert.equal(record.output_tokens, 2);
+      assert.equal(record.streaming, true);
+      assert.equal(record.protocol, source);
+      assert.equal(record.upstream_protocol, target);
+      assert.equal(record.response_bytes, Buffer.byteLength(text));
+      assert.ok(Number.isInteger(record.first_byte_ms) && record.first_byte_ms <= record.first_output_ms);
+      assert.equal(record.error_code, null);
     });
   }
+  await t.test('log distinguishes heartbeat, first content, completion, UTF-8 bytes and trusted client IP', async () => {
+    const body = JSON.stringify({ model: 'openai', stream: true, user: 'metrics-sse', messages: [{ role: 'user', content: '不应留存' }] });
+    const reply = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: {
+      authorization: 'Bearer flow-client', 'x-forwarded-for': '192.0.2.50, 198.51.100.8'
+    }, body });
+    const bytes = (await reply.arrayBuffer()).byteLength;
+    const rows = await admin('requests?q=198.51.100&status=success&protocol=openai');
+    assert.equal(rows.total, 1);
+    const item = rows.data[0];
+    assert.equal(item.request_id, reply.headers.get('x-request-id'));
+    assert.equal(item.client_ip, '198.51.100.8');
+    assert.equal(item.request_bytes, Buffer.byteLength(body));
+    assert.equal(item.response_bytes, bytes);
+    assert.ok(item.first_output_ms - item.first_byte_ms >= 30);
+    assert.ok(item.duration_ms - item.first_output_ms >= 30);
+    assert.equal(item.output_tokens_per_second, Number((10000 / item.duration_ms).toFixed(2)));
+    assert.doesNotMatch(JSON.stringify(item), /不应留存|heartbeat|正文|flow-client/);
+    assert.equal((await admin('requests?q=198.51.100&status=error')).total, 0);
+    assert.equal((await admin('requests?q=198.51.100&protocol=responses')).total, 0);
+    assert.deepEqual((await admin('overview')).recent[0], item);
+  });
+  await t.test('JSON reports first body byte before completion and HTTP errors omit upstream text', async () => {
+    const reply = await call('openai', 'openai', false, undefined, { user: 'metrics-json' });
+    const bytes = (await reply.arrayBuffer()).byteLength;
+    const [item] = (await admin(`requests?q=${reply.headers.get('x-request-id')}`)).data;
+    assert.equal(item.streaming, false);
+    assert.equal(item.client_ip, '127.0.0.1');
+    assert.equal(item.response_bytes, bytes);
+    assert.equal(item.first_output_ms, null);
+    assert.ok(Number.isInteger(item.first_byte_ms) && item.duration_ms - item.first_byte_ms >= 30);
+    assert.equal(item.output_tokens_per_second, Number((8000 / item.duration_ms).toFixed(2)));
+    const error = await call('openai', 'openai', false, undefined, { user: 'metrics-error' });
+    assert.equal(error.status, 429);
+    const errorBytes = (await error.arrayBuffer()).byteLength;
+    const log = (await admin('requests?q=upstream_http_429&status=4xx')).data[0];
+    assert.equal(log.response_bytes, errorBytes);
+    assert.equal(log.output_tokens_per_second, null);
+    assert.doesNotMatch(JSON.stringify(log), /private_value|sensitive upstream text/);
+    const denied = await call('openai', 'missing', false);
+    await denied.text();
+    const [reject] = (await admin('requests?q=route_denied')).data;
+    assert.equal(reject.status, 403);
+    assert.equal(reject.first_byte_ms, null);
+    assert.equal(reject.upstream_protocol, null);
+  });
   await t.test('streaming routes deliver the requested effort in the destination schema', async () => {
     const budget = { type: 'enabled', budget_tokens: 8192 };
     const sources = {
@@ -137,6 +206,9 @@ test('gateway streaming terminals, timeouts and client cancellation', { timeout:
       const rows = (await admin('requests')).data.filter(r => r.request_id === reply.headers.get('x-request-id'));
       assert.deepEqual(rows.map(r => r.status), [504]);
       assert.equal(rows[0].first_output_ms, null);
+      assert.ok(Number.isInteger(rows[0].first_byte_ms));
+      assert.equal(rows[0].error_code, 'upstream_timeout');
+      assert.equal(rows[0].output_tokens_per_second, null);
     }));
   });
   for (const source of Object.keys(paths)) await t.test(`${source}: client abort during partial JSON logs once as 499`, async () => {
@@ -153,6 +225,8 @@ test('gateway streaming terminals, timeouts and client cancellation', { timeout:
       if (logs.total > before) {
         assert.equal(logs.total, before + 1);
         assert.equal(logs.data[0].status, 499);
+        assert.equal(logs.data[0].error_code, 'client_disconnected');
+        assert.equal(logs.data[0].response_bytes, 0);
         return;
       }
       await delay(10);

@@ -556,6 +556,12 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   assert.equal(rawStream.status, 200);
   assert.match(rawSse, /event: response.created/);
   assert.match(rawSse, /hello/);
+  const rawLogs = await (await adminFetch(gatewayUrl, adminKey, `/requests?q=${rawStream.headers.get('x-request-id')}`)).json();
+  assert.equal(rawLogs.total, 1);
+  assert.equal(rawLogs.data[0].upstream_protocol, 'raw');
+  assert.equal(rawLogs.data[0].response_bytes, Buffer.byteLength(rawSse));
+  assert.ok(Number.isInteger(rawLogs.data[0].first_byte_ms));
+  assert.equal(rawLogs.data[0].output_tokens_per_second, null);
   assert.equal(seen.at(-1).url, '/v1/responses');
 
   const openaiStream = await fetch(`${gatewayUrl}/v1/chat/completions`, {

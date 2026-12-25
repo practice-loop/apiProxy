@@ -54,6 +54,17 @@ test('console fetches only page data, separates log filters and clears login sta
   release(); await stale;
   assert.deepEqual(paths.splice(0), ['/counts', '/keys?page=1&page_size=10&q=', '/counts', '/requests?page=1&page_size=10&q=term']);
   assert.equal(vm.runInContext('state.listResults.keys', sandbox), undefined);
+  vm.runInContext(`state.requests = { page: 1, page_size: 10, total: 1, data: [{
+    request_id: 'abc', public_model: '<m>', upstream_name: 'demo', client_ip: '2001:db8::1', streaming: true,
+    first_byte_ms: 0, duration_ms: 2500, output_tokens_per_second: 6.25, created_at: 42, status: 200
+  }] }; renderPage()`, sandbox);
+  const html = select('#content').innerHTML;
+  for (const field of ['2001:db8::1', '0 ms', '2.50 s', '6.25 tok/s', 'request-detail', '&lt;m&gt;']) assert.ok(html.includes(field), field);
+  assert.doesNotMatch(html, /<m>|NaN/);
+  assert.equal(vm.runInContext('rate({})', sandbox), '—');
+  vm.runInContext('state.pageNo.requests=7', sandbox);
+  await select('#content').change({ target: { dataset: { logFilter: 'status' }, value: 'error' } });
+  assert.deepEqual(paths.splice(0), ['/counts', '/requests?page=1&page_size=10&q=term&status=error']);
   await go('overview');
   assert.deepEqual(paths.splice(0), ['/overview?recent=0', '/requests?page=1&page_size=10&q=']);
   await go('settings');

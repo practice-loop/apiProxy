@@ -16,12 +16,21 @@ test('catalog import, incremental overview and migration preserve data', async t
     public_model TEXT, upstream_id TEXT, upstream_name TEXT, status INTEGER, duration_ms INTEGER,
     input_tokens INTEGER, output_tokens INTEGER, created_at INTEGER)`);
   db.prepare(`INSERT INTO request_logs(request_id,status,duration_ms,input_tokens,output_tokens,created_at) VALUES('old',502,20,5,6,?)`).run(now - 86400000);
+  db.exec(`CREATE VIRTUAL TABLE request_logs_fts USING fts5(public_model, upstream_name, request_id, status, content='request_logs', content_rowid='id', tokenize='trigram');
+    CREATE TABLE request_logs_fts_state(id INTEGER PRIMARY KEY, ready INTEGER);
+    INSERT INTO request_logs_fts_state VALUES(1,1);
+    INSERT INTO request_logs_fts(request_logs_fts) VALUES('rebuild');`);
   db.exec(`CREATE TABLE discovered_models(upstream_id TEXT, model_id TEXT, display_name TEXT, created_at INTEGER, discovered_at INTEGER,
     PRIMARY KEY(upstream_id, model_id));
     INSERT INTO discovered_models(upstream_id, model_id, discovered_at) VALUES('legacy', 'existing', 1)`);
   const { store, closeStore } = await import('../src/store.js');
   t.after(() => { db.close(); closeStore(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
-  assert.equal(store.listRequests().data[0].first_output_ms, null);
+  const legacy = store.listRequests({ query: 'old' }).data[0];
+  for (const key of ['first_output_ms', 'first_byte_ms', 'client_ip', 'protocol', 'streaming', 'request_bytes', 'response_bytes', 'error_code']) {
+    assert.equal(legacy[key], null, key);
+  }
+  assert.equal(legacy.output_tokens_per_second, null);
+  assert.ok(db.prepare('PRAGMA table_info(request_logs_fts)').all().some(col => col.name === 'client_ip'));
   assert.equal(db.prepare("SELECT effort_metadata FROM discovered_models WHERE model_id='existing'").get().effort_metadata, null);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_model_routes_upstream_model'").get());
   for (const id of ['a', 'b']) {

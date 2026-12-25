@@ -4,6 +4,7 @@ import { readProtocolSseBatches } from './sse.js';
 
 export async function writeWithBackpressure(res, chunk) {
   if (res.destroyed || res.writableEnded) return false;
+  res.onBodyChunk?.(chunk);
   if (res.write(chunk)) return true;
   return new Promise((resolve, reject) => {
     const cleanup = () => {

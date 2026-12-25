@@ -9,7 +9,7 @@ let refreshInterval = null;
 let fingerprintPoll = null;
 const refreshStatus = document.querySelector('#refresh-status');
 sessionStorage.removeItem('relayAdminToken'); // Discard legacy password storage without reading it.
-const emptyStateData = () => ({ page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, fingerprints: null });
+const emptyStateData = () => ({ page: 'overview', overview: null, upstreams: [], routes: [], keys: [], loaded: false, listResults: {}, requests: { data: [], total: 0, page: 1, page_size: 10 }, pageNo: {}, queries: {}, logFilters: {}, fingerprints: null });
 const state = { ...emptyStateData(), token: sessionStorage.getItem('relaySession') || '' };
 let sessionTimer;
 const content = document.querySelector('#content');
@@ -109,7 +109,9 @@ async function refreshData({ render = true } = {}) {
   const query = state.queries[page] ?? '';
   const pageNo = state.pageNo[page] ?? 1;
   const path = page === 'overview' ? 'requests' : page;
-  const loadPage = number => api(`/${path}?page=${number}&page_size=10&q=${encodeURIComponent(query)}`, { signal });
+  const filters = page === 'requests' ? Object.entries(state.logFilters).filter(([, value]) => value)
+    .map(([name, value]) => `&${name}=${encodeURIComponent(value)}`).join('') : '';
+  const loadPage = number => api(`/${path}?page=${number}&page_size=10&q=${encodeURIComponent(query)}${filters}`, { signal });
   try {
     const [overview, result, fingerprints] = await Promise.all([
       api(page === 'overview' ? '/overview?recent=0' : '/counts', { signal }),
@@ -255,13 +257,74 @@ function renderKeys() {
         ${result.total ? `<div class="table-wrap"><table><thead><tr><th>选择</th><th>名称</th><th>前缀</th><th>模型权限</th><th>状态</th><th>最近使用</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="7">没有匹配的密钥</td></tr>'}</tbody></table></div>${serverPager('keys', result)}` : emptyState('⌑', '还没有客户端密钥', '创建密钥后，客户端即可通过 Authorization: Bearer 调用网关。', '<button class="button button-primary button-small" data-action="add-key">创建访问密钥</button>')}
     </div><div class="panel" style="margin-top:15px"><div class="panel-title">客户端 Base URL</div><div class="panel-subtitle"><span class="code-inline">http://你的网关地址/v1</span> · 端点：<span class="code-inline">/chat/completions</span> 和 <span class="code-inline">/models</span></div></div>`;
 }
+const protocolNames = { openai: 'Chat', responses: 'Responses', anthropic: 'Messages', raw: 'Raw' };
+const requestTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+function latency(ms) {
+  if (ms == null) return '—';
+  return ms < 1000 ? `${fmtNumber(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+}
+function rate(item) {
+  return item.output_tokens_per_second == null ? '—' : `${fmtNumber(item.output_tokens_per_second)} tok/s`;
+}
+function requestMode(item) {
+  return item.streaming == null ? '—' : item.streaming ? '流式' : '非流式';
+}
+function requestFilter(key, label, options) {
+  return `<select data-log-filter="${key}" aria-label="${label}"><option value="">全部${label}</option>${Object.entries(options).map(([value, text]) =>
+    `<option value="${value}" ${state.logFilters[key] === value ? 'selected' : ''}>${text}</option>`).join('')}</select>`;
+}
+function requestRow(item) {
+  const status = Number(item.status);
+  const ip = esc(item.client_ip || '—');
+  const model = esc(item.public_model || '—');
+  const provider = esc(item.upstream_name || '—');
+  const time = new Date(item.created_at);
+  const stamp = `${time.getMonth() + 1}/${time.getDate()} ${requestTime.format(time)}`;
+  return `<tr>
+    <td class="log-source"><time>${stamp}</time><small title="${ip}">${ip}</small></td>
+    <td class="log-model"><strong title="${model}">${model}</strong><small title="${provider}">${provider}</small></td>
+    <td class="log-status"><span class="badge ${status < 400 ? 'badge-on' : status < 500 ? 'badge-warn' : 'log-failed'}">${status}</span><small>${requestMode(item)}</small></td>
+    <td data-label="首包耗时">${latency(item.first_byte_ms)}</td>
+    <td data-label="完整耗时">${latency(item.duration_ms)}</td>
+    <td data-label="输出速率" class="log-rate">${rate(item)}</td>
+    <td data-label="输入 / 输出">${fmtNumber(item.input_tokens)} / ${fmtNumber(item.output_tokens)}</td>
+    <td class="log-open"><button class="action-button" data-action="request-detail" data-id="${esc(item.request_id)}" aria-label="查看 ${model} ${stamp} 的请求详情">详情</button></td>
+  </tr>`;
+}
 function renderRequests() {
   const query = state.queries.requests ?? '';
-  const result = state.requests ?? { data: [], total: 0, page: 1, page_size: 10 };
-  const rows = result.data;
-  return `${heading('请求记录', '按状态、模型与渠道查看最近的网关调用。')}
-    <div class="table-card"><div class="table-toolbar"><div><h2>请求明细 <span class="muted">(${fmtNumber(result.total)})</span></h2><p>只保存耗时、状态和 token 统计，不保存请求正文。</p></div><label class="search-box"><span>⌕</span><input id="request-search" value="${esc(query)}" placeholder="搜索模型、渠道、请求 ID" aria-label="搜索请求记录"></label></div>
-    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>请求 ID</th><th>模型</th><th>渠道</th><th>状态</th><th title="网关收到首个正文或工具事件的时间，不含思考与角色事件">首段输出</th><th>总耗时</th><th>输入 tokens</th><th>输出 tokens</th><th>时间</th></tr></thead><tbody>${rows.map((item) => `<tr><td class="cell-mono">${esc(item.request_id.slice(0, 14))}…</td><td>${esc(item.public_model ?? '—')}</td><td>${esc(item.upstream_name ?? '—')}</td><td>${badge(Number(item.status) < 400, String(item.status), String(item.status))}</td><td>${item.first_output_ms == null ? '—' : `${fmtNumber(item.first_output_ms)} ms`}</td><td>${fmtNumber(item.duration_ms)} ms</td><td>${fmtNumber(item.input_tokens)}</td><td>${fmtNumber(item.output_tokens)}</td><td>${fmtDate(item.created_at)}</td></tr>`).join('')}</tbody></table></div>${serverPager('requests', result)}` : emptyState('↗', '没有匹配的请求', '更改搜索词或等待新的请求记录。')}</div>`;
+  const result = state.requests;
+  const filtered = query || state.logFilters.status || state.logFilters.protocol;
+  return `${heading('请求记录', '首包计到上游返回第一个响应体字节，输出速率按完整耗时计算。')}
+    <div class="table-card request-log"><div class="table-toolbar"><h2>请求明细 <span class="muted">(${fmtNumber(result.total)})</span></h2>
+      <div class="log-filters">
+        ${requestFilter('status', '状态', { success: '成功', error: '失败', '4xx': '4xx', '5xx': '5xx' })}
+        ${requestFilter('protocol', '入站协议', { openai: 'Chat', responses: 'Responses', anthropic: 'Messages' })}
+        <label class="search-box"><span aria-hidden="true">⌕</span><input id="request-search" value="${esc(query)}" placeholder="模型、渠道、IP、请求 ID、错误码" aria-label="搜索请求记录" maxlength="160"></label>
+      </div></div>
+    ${result.data.length ? `<div class="table-wrap"><table aria-label="请求性能明细"><thead><tr><th>时间 / 来源 IP</th><th>模型 / 渠道</th><th>状态</th><th>首包耗时</th><th>完整耗时</th><th>输出速率</th><th>输入 / 输出 tokens</th><th>操作</th></tr></thead><tbody>${result.data.map(requestRow).join('')}</tbody></table></div>${serverPager('requests', result)}` : filtered ? emptyState('↗', '没有匹配的请求', '调整状态、协议或搜索词。', '<button class="button button-secondary" data-action="clear-log-filters">清空筛选</button>') : emptyState('↗', '暂无请求记录', '网关处理完推理请求后会显示在这里。')}</div>`;
+}
+function requestDetail(item, trigger) {
+  const ms = value => value == null ? '—' : `${fmtNumber(value)} ms`;
+  const bytes = value => value == null ? '—' : `${fmtNumber(value)} B`;
+  const field = (name, value, wide = false) => `<div${wide ? ' class="log-wide"' : ''}><dt>${name}</dt><dd>${esc(value ?? '—')}</dd></div>`;
+  const protocol = key => protocolNames[key] ?? '—';
+  openModal('请求详情', 'REQUEST / ' + item.status, `<dl class="log-details">
+    ${field('请求 ID', item.request_id, true)}
+    ${field('完成时间', new Date(item.created_at).toLocaleString('zh-CN', { hour12: false }))}${field('来源 IP', item.client_ip)}
+    ${field('模型别名', item.public_model)}${field('上游渠道', item.upstream_name)}
+    ${field('入站 → 上游', `${protocol(item.protocol)} → ${protocol(item.upstream_protocol)}`)}${field('响应模式', requestMode(item))}
+    ${field('首包耗时', ms(item.first_byte_ms))}${field('首段输出', ms(item.first_output_ms))}
+    ${field('完整耗时', ms(item.duration_ms))}${field('平均输出速率', rate(item))}
+    ${field('输入 / 输出 tokens', `${fmtNumber(item.input_tokens)} / ${fmtNumber(item.output_tokens)}`)}${field('请求 / 响应体积', `${bytes(item.request_bytes)} / ${bytes(item.response_bytes)}`)}
+    ${field('密钥前缀', item.key_prefix)}${field('错误分类', item.error_code)}
+    </dl><p class="field-hint">首段输出只计流式正文或工具事件，不含心跳和思考。速率为输出 token 数除以完整秒数，缺少统计时显示“—”。</p>
+    <div class="form-actions"><button class="button button-secondary" data-close>关闭</button><button class="button button-primary" id="copy-request-id" autofocus>复制请求 ID</button></div>`, null);
+  detailTrigger = trigger;
+  modalBody.querySelector('#copy-request-id').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(item.request_id); toast('已复制请求 ID'); }
+    catch { toast('复制失败，请手动选取请求 ID', 'error'); }
+  });
 }
 function renderFingerprintSettings() {
   const data = state.fingerprints;
@@ -327,7 +390,13 @@ function openModal(title, eyebrow, body, onSubmit) {
   });
   modalBody.querySelector('[autofocus]')?.focus();
 }
-function closeModal() { modalBackdrop.classList.add('hidden'); modalBody.innerHTML = ''; }
+let detailTrigger;
+function closeModal() {
+  modalBackdrop.classList.add('hidden');
+  modalBody.innerHTML = '';
+  detailTrigger?.focus();
+  detailTrigger = null;
+}
 function withApiVersion(value, protocol = 'responses') {
   const base = String(value).replace(/\/+$/, '');
   if (protocol === 'raw' || !base) return base;
@@ -538,10 +607,9 @@ document.querySelector('#content').addEventListener('click', async (event) => {
   const pageButton = event.target.closest('[data-page-step]');
   if (pageButton) {
     activeRefreshController?.abort();
-    const key = pageButton.dataset.pageKey;
+    const key = state.page === 'overview' ? 'overview' : pageButton.dataset.pageKey;
     state.pageNo[key] = Math.max(1, (state.pageNo[key] ?? 1) + Number(pageButton.dataset.pageStep));
     try { await refreshData(); } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); }
-    if (state.token) { try { await refreshData(); } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); } }
     return;
   }
   const navButton = event.target.closest('[data-page]');
@@ -549,6 +617,16 @@ document.querySelector('#content').addEventListener('click', async (event) => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
   const { action, id } = button.dataset;
+  if (action === 'request-detail') {
+    const item = state.requests.data.find(row => row.request_id === id);
+    if (item) requestDetail(item, button);
+    return;
+  }
+  if (action === 'clear-log-filters') {
+    state.queries.requests = '';
+    state.logFilters = {};
+    return reloadLogs();
+  }
   if (action === 'retry-load') { try { await refreshData(); } catch (error) { toast(error.message, 'error'); } return; }
   if (action === 'fingerprint-sync') {
     button.disabled = true;
@@ -624,7 +702,19 @@ document.querySelector('#content').addEventListener('click', async (event) => {
     }
   } catch (error) { toast(error.message, 'error'); }
 });
+async function reloadLogs(focus) {
+  clearTimeout(state.searchTimer);
+  state.pageNo.requests = 1;
+  try {
+    if (await refreshData() && focus) document.querySelector(`[data-log-filter="${focus}"]`)?.focus();
+  } catch (error) { if (error.name !== 'AbortError') toast(error.message, 'error'); }
+}
 document.querySelector('#content').addEventListener('change', async (event) => {
+  const filter = event.target.dataset.logFilter;
+  if (filter) {
+    state.logFilters[filter] = event.target.value;
+    return reloadLogs(filter);
+  }
   if (event.target.matches('[data-select-page="routes"]')) document.querySelectorAll('[data-route-select]').forEach((input) => { input.checked = event.target.checked; });
   if (event.target.id === 'config-import-file' && event.target.files?.[0]) {
     const file = event.target.files[0];

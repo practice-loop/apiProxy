@@ -65,7 +65,7 @@ taskkill /PID <pid> /F
 - **一键导入（可选）**：用“导入全部”或“选择导入”把上游模型批量生成为显式路由；“公开模型名前缀”留空时别名就等于上游模型 ID。上游没有 `/models` 时，在渠道表单的“模型列表”里粘贴 ID（逗号或换行分隔）批量生成。
 - **模型路由**：将公开模型别名映射到 provider 的上游模型 ID，配置 1–1000 权重；支持分页、搜索、批量启用、停用和删除。
 - **访问密钥**：填写名称即可批量生成 `gw_...` key，自动访问全部已启用模型路由；新路由即时生效。支持重复复制，旧密钥首次复制时自动换发并使旧 token 失效；删除后立即失效并从列表移除。
-- **请求记录**：保留 request ID、公开模型、provider、HTTP 状态、耗时和 token 统计，不记 prompt 或密钥；默认滚动保留 30 天，支持按三字符以上内容快速检索。
+- **请求记录**：按来源 IP、请求 ID、模型、渠道、状态码、错误分类和密钥前缀检索，按状态与入站协议筛选。默认滚动保留 30 天，不保存提示词、响应正文或完整密钥。
 - **管理设置**：修改至少 6 位的管理员密码；导出/合并导入渠道与模型路由 JSON。导出文件不含 API Key；导入时匹配现有渠道会沿用本机密钥，新渠道可在 JSON 中填 `api_key`。不导入客户端访问密钥。
 - **自适应字段与脱敏**：同协议保留原生字段，跨协议映射兼容参数；渠道表单仅保留自动脱敏开关，并支持行内启停。
 
@@ -150,6 +150,17 @@ claude-model   Provider C  claude-sonnet      1
 
 当前不会对推理请求自动故障转移或重发。超时后上游是否已经执行无法从网关侧确定，重发会带来重复调用；失败记录保留在控制台统计中。
 
+### 请求记录指标
+
+`GET /admin/api/requests` 支持分页、`q` 子串检索、`status=success|error|4xx|5xx` 和 `protocol=openai|responses|anthropic` 组合筛选。记录通过客户端鉴权的推理请求，时间从进入推理处理器开始。
+
+- `first_byte_ms`：读到首个非空上游响应体分块，包括 SSE 心跳，不把响应头当作首包。
+- `first_output_ms`：流式首个正文或工具事件，可能晚于首包。Raw 和非流式不推算此值。
+- `duration_ms`：网关向系统提交完整响应或连接中断的耗时，不代表终端已收到全部数据。
+- `output_tokens_per_second`：成功请求输出 token 数 ÷ 完整耗时（秒），含等待时间，不是纯生成速度。缺少正数用量或有效耗时时返回 null。
+- `request_bytes`、`response_bytes`：读取请求体与写出响应体的字节数，不含 HTTP 头或分块开销。`error_code` 为网关分类，不存上游错误原文。
+- `client_ip`：默认取套接字地址。例如同机 Nginx 可设 `TRUSTED_PROXIES=127.0.0.1,::1`，并在代理中设置 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`。网关从右向左跳过可信代理，遇到首个非可信地址或格式错误即停止。只配置实际追加或重写此头的代理地址，修改后重启。旧记录缺失字段显示为“—”。
+
 ### 流式传输与协议边界
 
 - SSE 按字节增量扫描，单个未完成帧上限为 1 MiB；超限帧按上游流错误处理，不会先缓存整个响应。OpenAI Chat 要求 `[DONE]`，Anthropic 要求 `message_stop`，Responses 接受 `response.completed` 或规范的 `response.incomplete`；EOF 缺少终止事件会按上游失败处理。
@@ -223,6 +234,7 @@ Pi 1.10 的自定义模型选项来自本机 `~/.pi/agent/models.json`，不是�
 | `REQUEST_TIMEOUT_MS` | 接收完整客户端请求（含上传 body）的超时；与上游推理计时分离 | `30000` |
 | `MAX_UPSTREAM_RESPONSE_BYTES` | 缓冲式上游 JSON/错误响应体上限；SSE 单帧另限 1 MiB，Raw 流直通 | `16777216` |
 | `MAX_BODY_BYTES` | 客户端请求体上限 | `8388608` |
+| `TRUSTED_PROXIES` | 可写入 `X-Forwarded-For` 的反向代理 IP 或 CIDR，多个用逗号分隔；留空时仅记录直连 IP | 空 |
 | `REQUEST_LOG_RETENTION_DAYS` | 请求日志保留天数；`0` 关闭自动过期 | `30` |
 | `UPSTREAM_BASE_URL`, `UPSTREAM_API_KEY`, `MODELS` | 旧版单 Responses upstream 回退配置 | 未设置 |
 
