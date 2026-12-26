@@ -172,7 +172,7 @@ async function matchesAdminPassword(password) {
 // Console sessions have an absolute lifetime. Session and legacy Bearer
 // credentials use separate schemes so an expired session never reaches scrypt.
 const adminSessions = new Map();
-const sessionLifetime = 30 * 60 * 1000;
+const sessionLifetime = 3 * 60 * 60 * 1000;
 function issueSession() {
   const now = Date.now();
   for (const [id, expiry] of adminSessions) if (expiry <= now) adminSessions.delete(id);

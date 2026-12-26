@@ -95,7 +95,7 @@ taskkill /PID <pid> /F
 - `FINGERPRINT_CODEX_VERSION` 等环境变量可固定单个版本；控制台会显示有效版本。
 - 同步仅更新 HTTP 头中的版本标识，不安装客户端软件，也不改动 TLS/HTTP/2 实现。
 
-旧版管理客户端可继续使用管理员 Bearer 密码。控制台登录请求额外携带 `session: true`，服务端返回 30 分钟绝对有效期的随机会话；控制台只把会话令牌存于当前标签页的 sessionStorage，不保存管理员密码。管理 API 使用 `Authorization: Session <token>`，`POST /admin/api/logout` 撤销当前会话，修改管理员密码会撤销全部存活会话。`GET /admin/api/fingerprints` 查询状态，`POST /admin/api/fingerprints/sync` 返回 202 并启动手动检查。
+旧版管理客户端可继续使用管理员 Bearer 密码。控制台登录请求额外携带 `session: true`，服务端返回 3 小时绝对有效期的随机会话；控制台只把会话令牌存于当前标签页的 sessionStorage，不保存管理员密码。管理 API 使用 `Authorization: Session <token>`，`POST /admin/api/logout` 撤销当前会话，修改管理员密码会撤销全部存活会话。`GET /admin/api/fingerprints` 查询状态，`POST /admin/api/fingerprints/sync` 返回 202 并启动手动检查。
 
 `GET /admin/api/overview` 保留 `recent` 字段供旧客户端使用；`?recent=0` 返回不带最近 200 条日志的精简总览；新增 `GET /admin/api/counts` 只返回渠道、路由、模型和密钥计数。流式请求记录的 `first_output_ms` 表示收到首个正文或工具增量的耗时，不保存正文。
 

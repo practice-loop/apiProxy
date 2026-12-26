@@ -52,7 +52,10 @@ test('admin password survives restart, lists paginate, route batches and channel
     assert.equal(result.status, 200);
     const session = await result.json();
     assert.match(session.token, /^[A-Za-z0-9_-]{43}$/);
-    assert.ok(session.expires_at > Date.now() && session.expires_at <= Date.now() + 1800000);
+    const issuedAt = session.expires_at - 3 * 60 * 60 * 1000;
+    // Compare with the server clock; HTTP Date has one-second precision.
+    const serverTime = Date.parse(result.headers.get('date'));
+    assert.ok(Math.abs(issuedAt - serverTime) < 1000, 'session expires three hours after issue');
     return session.token;
   };
   const withSession = (token, path = '/counts', method = 'GET') => fetch(`${base}/admin/api${path}`, {

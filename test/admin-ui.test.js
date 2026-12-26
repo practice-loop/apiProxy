@@ -16,18 +16,20 @@ test('console fetches only page data, separates log filters and clears login sta
   };
   const storage = new Map([['relayAdminToken', 'obsolete']]);
   const paths = [];
+  const expiresAt = Date.now() + 3 * 60 * 60 * 1000;
+  const timers = [];
   let release;
   const sandbox = vm.createContext({
     document: { querySelector: select, querySelectorAll: () => [], addEventListener() {} },
     window: { addEventListener() {} }, Headers, AbortController, DOMException,
-    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+    setTimeout(fn, delay) { timers.push(delay); }, clearTimeout() {}, setInterval() {}, clearInterval() {},
     sessionStorage: { getItem: key => storage.get(key), setItem: (key, val) => storage.set(key, val), removeItem: key => storage.delete(key) },
     async fetch(url, options) {
       const path = url.slice('/admin/api'.length);
       paths.push(path);
       if (path === '/login') {
         assert.equal(JSON.parse(options.body).session, true);
-        return Response.json({ token: 'session-only', expires_at: Date.now() + 1800000 });
+        return Response.json({ token: 'session-only', expires_at: expiresAt });
       }
       assert.equal(options.headers.get?.('authorization') ?? options.headers.authorization, 'Session session-only');
       if (path.startsWith('/keys?')) await new Promise(resolve => { release = resolve; });
@@ -41,6 +43,8 @@ test('console fetches only page data, separates log filters and clears login sta
   select('#admin-token').value = 'test-password';
   await select('#auth-form').submit({ preventDefault() {} });
   assert.equal(storage.get('relaySession'), 'session-only');
+  assert.equal(Number(storage.get('relayExpires')), expiresAt);
+  assert.ok(timers.some(ms => ms >= expiresAt - Date.now() && ms <= 3 * 60 * 60 * 1000));
   assert.ok(![...storage.values()].includes('test-password'));
   assert.deepEqual(paths.splice(0), ['/login', '/overview?recent=0', '/requests?page=1&page_size=10&q=']);
   const go = page => vm.runInContext(`navigatePage('${page}')`, sandbox);
