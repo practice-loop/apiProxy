@@ -225,8 +225,8 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const fingerprintStatus = await adminFetch(gatewayUrl, adminKey, '/fingerprints');
   assert.equal(fingerprintStatus.status, 200);
   const fingerprintData = await fingerprintStatus.json();
-  assert.equal(fingerprintData.profiles.length, 18);
-  assert.equal(fingerprintData.profiles.filter((item) => item.automatic).length, 11);
+  assert.equal(fingerprintData.profiles.length, 3);
+  assert.equal(fingerprintData.profiles.filter((item) => item.automatic).length, 3);
   assert.equal(fingerprintData.mode, 'manual');
   assert.equal((await adminFetch(gatewayUrl, adminKey, '/fingerprints/settings', { method: 'PUT', body: JSON.stringify({ enabled: false }) })).status, 404);
   const rejected = await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
@@ -752,11 +752,13 @@ data: ${JSON.stringify({ type: 'response.completed', response })}
   const missingCredential = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(withoutCredential) });
   assert.equal(missingCredential.status, 400);
   assert.equal((await adminFetch(gatewayUrl, adminKey, '/upstreams')).status, 200);
-  const portable = { ...withoutCredential, upstreams: [{ ...withoutCredential.upstreams[0], api_key: 'portable-provider-secret' }], routes: [{ id: 'source-route-id', public_model: 'portable-alias', upstream_id: 'portable-source', upstream_model: 'portable-model', weight: 2, enabled: true }] };
+  const portable = { ...withoutCredential, upstreams: [{ ...withoutCredential.upstreams[0], api_key: 'portable-provider-secret', fingerprint: 'cline' }], routes: [{ id: 'source-route-id', public_model: 'portable-alias', upstream_id: 'portable-source', upstream_model: 'portable-model', weight: 2, enabled: true }] };
   const importedConfigResponse = await adminFetch(gatewayUrl, adminKey, '/settings/config/import', { method: 'POST', body: JSON.stringify(portable) });
   if (importedConfigResponse.status !== 200) throw new Error(await importedConfigResponse.text());
   const importedResult = await importedConfigResponse.json();
   assert.deepEqual(importedResult, { imported: true, upstreams: 1, routes: 1 });
+  const importedUpstreams = await (await adminFetch(gatewayUrl, adminKey, '/upstreams')).json();
+  assert.equal(importedUpstreams.data.find((item) => item.name === 'Portable Provider').fingerprint, 'auto');
   const importedModels = await (await fetch(`${gatewayUrl}/v1/models`, { headers: { authorization: 'Bearer legacy-client-secret' } })).json();
   assert.equal(importedModels.data.some((model) => model.id === 'portable-alias'), true);
   assert.equal(importedModels.data.some((model) => model.id === 'portable-model'), false);

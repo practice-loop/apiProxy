@@ -13,29 +13,9 @@ const PASSTHROUGH_HEADERS = [
   'x-stainless-lang', 'x-stainless-package-version', 'x-stainless-os', 'x-stainless-arch',
   'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-retry-count',
   'anthropic-beta', 'anthropic-version', 'anthropic-dangerous-direct-browser-access', 'x-app',
-  'openai-beta', 'x-title', 'x-opencode-client', 'x-zcode-client', 'x-cursor-client-version', 'x-cursor-client-type',
+  'openai-beta', 'x-title', 'x-opencode-client',
   ...CODEX_CONTEXT_HEADERS
 ];
-
-const CHROME_TLS = {
-  minVersion: 'TLSv1.2',
-  maxVersion: 'TLSv1.3',
-  ciphers: [
-    'ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256',
-    'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES256-GCM-SHA384',
-    'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
-    'ECDHE-RSA-AES128-SHA', 'ECDHE-RSA-AES256-SHA',
-    'AES128-GCM-SHA256', 'AES256-GCM-SHA384', 'AES128-SHA', 'AES256-SHA'
-  ].join(':'),
-  ecdhCurve: 'X25519:P-256:P-384',
-  sigalgs: [
-    'ecdsa_secp256r1_sha256', 'rsa_pss_rsae_sha256', 'rsa_pkcs1_sha256',
-    'ecdsa_secp384r1_sha384', 'rsa_pss_rsae_sha384', 'rsa_pkcs1_sha384',
-    'rsa_pss_rsae_sha512', 'rsa_pkcs1_sha512'
-  ].join(':'),
-  honorCipherOrder: true,
-  ALPNProtocols: ['h2', 'http/1.1']
-};
 
 const RUSTLS_TLS = {
   minVersion: 'TLSv1.2',
@@ -46,11 +26,19 @@ const RUSTLS_TLS = {
   ALPNProtocols: ['h2', 'http/1.1']
 };
 
+const ACTIVE_CLIENTS = ['codex', 'claude-code', 'opencode'];
+const CONTROL_PROFILES = ['auto', 'passthrough', 'node'];
+const supportedVersions = (versions) => Object.fromEntries(
+  ACTIVE_CLIENTS
+    .map((name) => [name, versions?.[name]])
+    .filter(([, version]) => typeof version === 'string')
+);
+
 const VERSION_MANIFEST = JSON.parse(readFileSync(new URL('./fingerprint-versions.json', import.meta.url), 'utf8'));
-let CLIENT_VERSIONS = Object.freeze({ ...VERSION_MANIFEST.versions });
+let CLIENT_VERSIONS = Object.freeze(supportedVersions(VERSION_MANIFEST.versions));
 if (process.env.FINGERPRINT_VERSIONS_FILE) {
   const saved = JSON.parse(readFileSync(process.env.FINGERPRINT_VERSIONS_FILE, 'utf8'));
-  CLIENT_VERSIONS = Object.freeze({ ...CLIENT_VERSIONS, ...saved.versions });
+  CLIENT_VERSIONS = Object.freeze({ ...CLIENT_VERSIONS, ...supportedVersions(saved.versions) });
 }
 
 function clientVersion(name, fallback = CLIENT_VERSIONS[name]) {
@@ -88,22 +76,13 @@ function codexTerminalUserAgent() {
 function codexUserAgent() {
   return `codex_cli_rs/${clientVersion('codex')} (${codexOsType()} ${os.release()}; ${codexArchitecture()}) ${codexTerminalUserAgent()}`;
 }
-function chromeMajor() {
-  return String(clientVersion('chrome')).split('.')[0] || '160';
-}
-
-const CHROME_H2 = { headerTableSize: 65536, enablePush: false, initialWindowSize: 6291456, maxHeaderListSize: 262144, maxConcurrentStreams: 1000 };
-const CODEX_H2 = { headerTableSize: 4096, enablePush: false, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 };
-const browserHeaders = () => ({
-  'accept-language': 'en-US,en;q=0.9',
-  'sec-ch-ua': `"Chromium";v="${chromeMajor()}", "Not_A Brand";v="24", "Google Chrome";v="${chromeMajor()}"`,
-  'sec-ch-ua-mobile': '?0',
-  'sec-ch-ua-platform': '"Windows"'
-});
+const PASSTHROUGH_H2 = { headerTableSize: 65536, enablePush: false, initialWindowSize: 6291456, maxHeaderListSize: 262144, maxConcurrentStreams: 1000 };
+const CLI_H2 = { headerTableSize: 4096, enablePush: false, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 };
+const CODEX_H2 = CLI_H2;
 
 function createProfiles() { return {
   auto: { label: '自动（透传客户端 UA，缺失时用 Codex）', passthrough: true, fallback: 'codex', tls: RUSTLS_TLS, h2: CODEX_H2 },
-  passthrough: { label: '原样透传客户端请求头', passthrough: true, tls: RUSTLS_TLS, h2: CHROME_H2 },
+  passthrough: { label: '原样透传客户端请求头', passthrough: true, tls: RUSTLS_TLS, h2: PASSTHROUGH_H2 },
   codex: {
     label: 'Codex CLI',
     headers: {
@@ -122,39 +101,21 @@ function createProfiles() { return {
       'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14',
       'anthropic-dangerous-direct-browser-access': 'true'
     },
-    tls: RUSTLS_TLS, h2: CHROME_H2
+    contextHeaders: ['x-client-name', 'x-client-version', 'x-stainless-lang', 'x-stainless-package-version', 'x-stainless-os', 'x-stainless-arch', 'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-retry-count'],
+    tls: RUSTLS_TLS, h2: CLI_H2
   },
-  opencode: { label: 'OpenCode', headers: { 'user-agent': `opencode/${clientVersion('opencode')} (linux x64)`, 'x-opencode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  zcode: { label: 'ZCode', headers: { 'user-agent': `ZCode/${clientVersion('zcode')} (darwin arm64)`, 'x-zcode-client': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  deepseek: { label: 'DeepSeek Harness', headers: { 'user-agent': `DeepSeek-Harness/${clientVersion('deepseek')}`, 'x-client-name': 'deepseek-harness' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  hermes: { label: 'Hermes Agent', headers: { 'user-agent': `HermesAgent/${clientVersion('hermes')}`, 'x-client-name': 'hermes' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  minis: { label: 'MiniS', headers: { 'user-agent': `MiniS/${clientVersion('minis')}`, 'x-client-name': 'minis' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  workbuddy: { label: 'WorkBuddy', headers: { 'user-agent': `WorkBuddy/${clientVersion('workbuddy')}`, 'x-client-name': 'workbuddy' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  cursor: { label: 'Cursor', headers: { 'user-agent': `Cursor/${clientVersion('cursor')} (darwin arm64)`, 'x-cursor-client-version': clientVersion('cursor'), 'x-cursor-client-type': 'cli' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  pi: { label: 'pi / omp', headers: { 'user-agent': `pi/${clientVersion('pi')} (omp)`, 'x-client-name': 'pi' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  qoder: { label: 'Qoder', headers: { 'user-agent': `Qoder/${clientVersion('qoder')}`, 'x-client-name': 'qoder' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  kilo: { label: 'Kilo Code', headers: { 'user-agent': `Kilo-Code/${clientVersion('kilo')}`, 'x-client-name': 'kilo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  cline: { label: 'Cline', headers: { 'user-agent': `Cline/${clientVersion('cline')}`, 'x-client-name': 'cline' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  roo: { label: 'Roo Code', headers: { 'user-agent': `Roo-Code/${clientVersion('roo')}`, 'x-client-name': 'roo' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  trae: { label: 'Trae', headers: { 'user-agent': `Trae/${clientVersion('trae')}`, 'x-client-name': 'trae' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  copilot: { label: 'GitHub Copilot', headers: { 'user-agent': `GitHubCopilot/${clientVersion('copilot')} (darwin arm64)`, 'x-client-name': 'copilot' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  grok: { label: 'Grok CLI', headers: { 'user-agent': `grok-cli/${clientVersion('grok')}`, 'x-client-name': 'grok' }, tls: RUSTLS_TLS, h2: CHROME_H2 },
-  chrome: {
-    label: `Chrome ${chromeMajor()}（浏览器）`,
-    headers: {
-      'user-agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${clientVersion('chrome')} Safari/537.36`,
-      accept: 'application/json', ...browserHeaders(),
-      'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-site',
-      'accept-encoding': 'gzip, deflate, br, zstd'
-    },
-    tls: CHROME_TLS, h2: CHROME_H2
+  opencode: {
+    label: 'OpenCode',
+    headers: { 'user-agent': `opencode/${clientVersion('opencode')} (linux x64)`, 'x-opencode-client': 'cli' },
+    contextHeaders: ['x-client-name', 'x-client-version'],
+    tls: RUSTLS_TLS, h2: CLI_H2
   },
   node: { label: 'Node 默认', headers: {}, tls: undefined, h2: undefined }
 };
-
 }
 export let PROFILES = createProfiles();
 export const PROFILE_NAMES = Object.keys(PROFILES);
+export { ACTIVE_CLIENTS, CONTROL_PROFILES };
 export let CLIENT_VERSION_TABLE = CLIENT_VERSIONS;
 export { clientVersion };
 
@@ -207,6 +168,28 @@ function pickCodexClientIdentity(inbound) {
   if (typeof version === 'string' && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) picked.version = version;
   return picked;
 }
+
+function pickClaudeClientIdentity(inbound) {
+  const picked = {};
+  if (!inbound) return picked;
+  const userAgent = inbound['user-agent'];
+  if (typeof userAgent === 'string' && /^claude-cli\/\d+\.\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)? \(external, cli\)$/.test(userAgent)) {
+    picked['user-agent'] = userAgent;
+  }
+  if (inbound['x-app'] === 'cli') picked['x-app'] = 'cli';
+  return picked;
+}
+
+function pickOpenCodeClientIdentity(inbound) {
+  const picked = {};
+  if (!inbound) return picked;
+  const userAgent = inbound['user-agent'];
+  if (typeof userAgent === 'string' && /^opencode\/\d+\.\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)? \((?:linux|darwin|win32) (?:x64|arm64|x86|aarch64)\)$/.test(userAgent)) {
+    picked['user-agent'] = userAgent;
+  }
+  if (inbound['x-opencode-client'] === 'cli') picked['x-opencode-client'] = 'cli';
+  return picked;
+}
 export function upstreamTransport(fingerprint) {
   const { profile } = resolveProfile(fingerprint);
   return { tls: profile.tls, h2: profile.h2 };
@@ -230,6 +213,8 @@ export function buildUpstreamHeaders({ fingerprint, protocol, apiKey, inbound, a
     identity = { ...profile.headers };
     if (profile.contextHeaders) Object.assign(identity, pickInboundHeaders(inbound, profile.contextHeaders));
     if (name === 'codex') Object.assign(identity, pickCodexClientIdentity(inbound));
+    if (name === 'claude-code') Object.assign(identity, pickClaudeClientIdentity(inbound));
+    if (name === 'opencode') Object.assign(identity, pickOpenCodeClientIdentity(inbound));
   }
 
   delete identity.accept;

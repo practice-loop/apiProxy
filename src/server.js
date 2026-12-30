@@ -684,8 +684,12 @@ function parseUpstreamInput(body, existing = null) {
   const baseUrl = normalizeBaseUrl(body.base_url, protocol);
   const key = typeof body.api_key === 'string' ? body.api_key.trim() : '';
   if (!existing && !key) throw apiError(400, 'api_key is required when creating an upstream', 'api_key_required');
-  const fingerprint = body.fingerprint === undefined ? (existing?.fingerprint ?? 'auto') : String(body.fingerprint).trim().toLowerCase();
-  if (!PROFILE_NAMES.includes(fingerprint)) throw apiError(400, `fingerprint must be one of: ${PROFILE_NAMES.join(', ')}`, 'invalid_fingerprint');
+  const requestedFingerprint = body.fingerprint === undefined ? (existing?.fingerprint ?? 'auto') : String(body.fingerprint).trim().toLowerCase();
+  let fingerprint = requestedFingerprint;
+  if (!PROFILE_NAMES.includes(fingerprint)) {
+    if (body.fingerprint !== undefined) throw apiError(400, `fingerprint must be one of: ${PROFILE_NAMES.join(', ')}`, 'invalid_fingerprint');
+    fingerprint = 'auto';
+  }
   let extraHeaders = parseJsonColumn(existing?.extra_headers);
   if (body.extra_headers !== undefined) {
     if (body.extra_headers === null || body.extra_headers === '') extraHeaders = null;
@@ -804,8 +808,9 @@ async function handleAdminApi(req, res, url) {
         const match = current.find((row) => row.id === item.id && row.name === name && row.base_url === baseUrl && row.protocol === protocol)
           ?? current.find((row) => row.name === name && row.base_url === baseUrl && row.protocol === protocol);
         const existing = match ? store.getUpstream(match.id) : null;
+        const importedFingerprint = typeof item.fingerprint === 'string' ? item.fingerprint.trim().toLowerCase() : 'auto';
         const source = { ...item, name, base_url: baseUrl, protocol,
-          enabled: parseEnabled(item.enabled, true), fingerprint: item.fingerprint ?? 'auto',
+          enabled: parseEnabled(item.enabled, true), fingerprint: PROFILE_NAMES.includes(importedFingerprint) ? importedFingerprint : 'auto',
           extra_headers: item.extra_headers ?? null,
           privacy_enabled: item.privacy_config?.enabled ?? true };
         const parsed = parseUpstreamInput(source, existing);

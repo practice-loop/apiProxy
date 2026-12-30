@@ -20,11 +20,9 @@ const toastStack = document.querySelector('#toast-stack');
 const titles = { overview: '总览', upstreams: '上游渠道', routes: '模型路由', keys: '访问密钥', requests: '请求记录', settings: '管理设置' };
 const FINGERPRINT_LABELS = {
   auto: '自动（透传客户端 UA，缺失用 Codex）', passthrough: '原样透传客户端请求头', codex: 'Codex CLI',
-  'claude-code': 'Claude Code', opencode: 'OpenCode', zcode: 'ZCode', deepseek: 'DeepSeek Harness',
-  hermes: 'Hermes Agent', minis: 'MiniS', workbuddy: 'WorkBuddy', cursor: 'Cursor', pi: 'pi / omp',
-  qoder: 'Qoder', kilo: 'Kilo Code', cline: 'Cline', roo: 'Roo Code', trae: 'Trae',
-  copilot: 'GitHub Copilot', grok: 'Grok CLI', chrome: 'Chrome（浏览器）', node: 'Node 默认'
+  'claude-code': 'Claude Code', opencode: 'OpenCode', node: 'Node 默认'
 };
+const FINGERPRINT_NAMES = ['auto', 'passthrough', 'codex', 'claude-code', 'opencode', 'node'];
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -404,6 +402,7 @@ function withApiVersion(value, protocol = 'responses') {
 }
 function upstreamForm(item = null) {
   const editing = Boolean(item);
+  const selectedFingerprint = FINGERPRINT_NAMES.includes(item?.fingerprint) ? item.fingerprint : 'auto';
   openModal(editing ? '编辑上游渠道' : '添加上游渠道', 'UPSTREAM PROVIDER', `<form class="form-grid">
     <label class="field"><span class="field-label">渠道名称</span><input name="name" required maxlength="120" value="${esc(item?.name)}" placeholder="例如：Provider A" autofocus></label>
     <label class="field"><span class="field-label">渠道协议</span><select name="protocol"><option value="responses" ${(item?.protocol ?? 'responses') === 'responses' ? 'selected' : ''}>OpenAI Responses API</option><option value="openai" ${item?.protocol === 'openai' ? 'selected' : ''}>OpenAI Chat Completions API</option><option value="anthropic" ${item?.protocol === 'anthropic' ? 'selected' : ''}>Anthropic Messages API</option><option value="raw" ${item?.protocol === 'raw' ? 'selected' : ''}>Raw 透传（任意 OpenAI 兼容上游）</option></select><span class="field-hint">Responses 发送到 /responses；OpenAI 发送到 /chat/completions；Anthropic 发送到 /v1/messages；Raw 按客户端原始路径透传，请求体除 model 外一字不改，新上游零适配。</span></label>
@@ -412,8 +411,8 @@ function upstreamForm(item = null) {
     <label class="field"><span class="field-label">上游 API Key ${editing ? '（留空保持不变）' : ''}</span><input name="api_key" type="password" autocomplete="new-password" ${editing ? '' : 'required'} placeholder="${editing ? '••••••••••••••（已加密保存）' : 'sk-…'}"><span class="field-hint">凭据加密保存，不会在列表或编辑表单中回显。</span></label>
     <label class="check-row"><input type="checkbox" name="enabled" ${item?.enabled !== false ? 'checked' : ''}> 启用此上游参与路由</label>
     <label class="field"><span class="field-label">客户端指纹伪装</span>
-      <select name="fingerprint">${['auto','passthrough','codex','claude-code','opencode','zcode','deepseek','hermes','minis','workbuddy','cursor','pi','qoder','kilo','cline','roo','trae','copilot','grok','chrome','node'].map((name) => `<option value="${name}" ${(item?.fingerprint ?? 'auto') === name ? 'selected' : ''}>${FINGERPRINT_LABELS[name] ?? name}</option>`).join('')}</select>
-      <span class="field-hint">档位设置出站请求头和部分连接参数。auto 转发入站 User-Agent；Node 默认不添加 User-Agent，除非在附加请求头中指定。</span>
+      <select name="fingerprint">${FINGERPRINT_NAMES.map((name) => `<option value="${name}" ${selectedFingerprint === name ? 'selected' : ''}>${FINGERPRINT_LABELS[name] ?? name}</option>`).join('')}</select>
+      <span class="field-hint">保留 Codex CLI、Claude Code、OpenCode 三种核心客户端指纹。auto 转发入站客户端身份，Node 默认不添加 User-Agent。</span>
     </label>
     <label class="field"><span class="field-label">附加请求头（JSON，可选）</span><textarea name="extra_headers" placeholder='{"x-custom":"1"}'>${item?.extra_headers ? esc(JSON.stringify(item.extra_headers)) : ''}</textarea><span class="field-hint">最后覆盖写入，用于补充上游要求的特定头。</span></label>
     <label class="check-row"><input type="checkbox" name="privacy_enabled" ${item ? (item.privacy_config?.enabled ? 'checked' : '') : 'checked'}> 出站内容自动脱敏（内置识别，协议元数据与签名字段保持原样）</label>

@@ -91,7 +91,7 @@ export function createFingerprintSync({ file, validate = validateVersions, apply
     if (!saved.versions || typeof saved.versions !== 'object' || Array.isArray(saved.versions)) throw new Error('Invalid saved client versions');
     const versions = { ...state.versions };
     for (const [name, version] of Object.entries(saved.versions)) {
-      if (!Object.hasOwn(manifest.versions, name)) throw new Error('Unknown client profile');
+      if (!Object.hasOwn(manifest.versions, name) || !Object.hasOwn(versions, name)) continue;
       if (compareVersions(version, versions[name]) >= 0) versions[name] = version;
     }
     apply(versions);

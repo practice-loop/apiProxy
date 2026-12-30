@@ -138,23 +138,40 @@ test('unknown fingerprint falls back to auto', () => {
   assert.equal(profileName, 'auto');
 });
 
-test('every client profile exposes a current-format version and the Chrome profile matches its sec-ch-ua major', async () => {
+test('fixed CLI profiles keep their identity against arbitrary inbound headers', () => {
+  const claude = buildUpstreamHeaders({
+    fingerprint: 'claude-code', protocol: 'anthropic', apiKey: 'k',
+    inbound: { 'user-agent': 'curl/8.0', 'x-app': 'browser' }
+  }).headers;
+  assert.match(claude['user-agent'], /^claude-cli\/.* \(external, cli\)$/);
+  assert.equal(claude['x-app'], 'cli');
+
+  const opencode = buildUpstreamHeaders({
+    fingerprint: 'opencode', protocol: 'openai', apiKey: 'k',
+    inbound: { 'user-agent': 'Mozilla/5.0', 'x-opencode-client': 'browser' }
+  }).headers;
+  assert.match(opencode['user-agent'], /^opencode\/.* \(linux x64\)$/);
+  assert.equal(opencode['x-opencode-client'], 'cli');
+
+  const valid = buildUpstreamHeaders({
+    fingerprint: 'claude-code', protocol: 'anthropic', apiKey: 'k',
+    inbound: { 'user-agent': 'claude-cli/2.1.346 (external, cli)', 'x-app': 'cli' }
+  }).headers;
+  assert.equal(valid['user-agent'], 'claude-cli/2.1.346 (external, cli)');
+});
+
+test('every retained client profile exposes a current-format version', async () => {
   const { PROFILES, CLIENT_VERSION_TABLE, clientVersion } = await import('../src/fingerprint.js');
+  assert.deepEqual(PROFILE_NAMES, ['auto', 'passthrough', 'codex', 'claude-code', 'opencode', 'node']);
   const semver = /^\d+\.\d+\.\d+/;
   for (const [name, expected] of Object.entries(CLIENT_VERSION_TABLE)) {
     const profile = PROFILES[name];
     assert.ok(profile, `profile ${name} exists`);
-    if (name === 'chrome') continue;
     assert.match(clientVersion(name), semver, `${name} has semver`);
     assert.equal(clientVersion(name), expected);
     const ua = profile.headers['user-agent'];
     assert.ok(ua.includes(expected), `${name} UA carries ${expected}: ${ua}`);
   }
-  const chrome = PROFILES.chrome.headers;
-  const major = CLIENT_VERSION_TABLE.chrome.split('.')[0];
-  assert.ok(chrome['user-agent'].includes(`Chrome/${CLIENT_VERSION_TABLE.chrome}`));
-  assert.ok(chrome['sec-ch-ua'].includes(`v="${major}"`), 'sec-ch-ua major matches UA');
-  assert.ok(PROFILES.chrome.label.includes(major));
 });
 
 test('version can be overridden per client by environment variable without code edits', async () => {

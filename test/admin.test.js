@@ -103,6 +103,7 @@ test('admin password survives restart, lists paginate, route batches and channel
     assert.equal(saved.status, 200);
     assert.equal((await saved.json()).fingerprint, fingerprint);
   };
+  assert.equal((await admin(`/upstreams/${channel.id}`, 'PUT', { ...channel, fingerprint: 'cline' })).status, 400);
   await setProfile('node');
   assert.equal((await proxy('/chat/completions', user)).status, 200);
   assert.equal(upstreamRequests.at(-1).path, '/v1/chat/completions');

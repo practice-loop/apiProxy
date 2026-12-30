@@ -73,12 +73,13 @@ taskkill /PID <pid> /F
 
 渠道档位可以设置 `User-Agent`、`originator`、`anthropic-beta`、`x-app` 等请求头。档位不等同于实际客户端，也不改变上游协议、鉴权或模型权限。
 
-- 渠道表单“客户端指纹伪装”下拉：`auto` / `passthrough` / `codex` / `claude-code` / `opencode` / `zcode` / `deepseek` / `hermes` / `minis` / `workbuddy` / `cursor` / `pi` / `qoder` / `kilo` / `cline` / `roo` / `trae` / `copilot` / `grok` / `chrome` / `node`。
+- 渠道表单“客户端指纹伪装”下拉：`auto` / `passthrough` / `codex` / `claude-code` / `opencode` / `node`。
 - `auto`（默认）：透传入站请求的 UA、`originator`、`version`、`session_id`、`x-stainless-*`、`anthropic-beta`、`anthropic-version`、`x-app`、`x-client-name` 等白名单头；客户端没带 UA 时回落到 Codex 指纹。
 - 固定档位：写入该客户端的 UA 版本号与配套头，例如 `claude-code` 会发 `user-agent: claude-cli/<当前版本> (external, cli)`、`x-app: cli`、`anthropic-version: 2023-06-01`、`anthropic-beta: claude-code-20250219,oauth-2025-04-20,...`。
 - `node`（Node 默认）：使用 Node.js 默认 TLS 与 HTTP/2 参数，不发送预设或入站的 `User-Agent`；在「附加请求头」显式配置时仍会发送。
-- 其他档位可设置 Node.js 支持的部分 TLS 和 HTTP/2 参数；这不是对真实客户端握手的逐字节复现。
+- `codex`、`claude-code`、`opencode` 使用 CLI 连接参数和固定客户端头。入站请求携带同类客户端的合法 UA 时，保留其运行版本和平台信息，普通 UA 不会覆盖固定指纹。
 - “附加请求头（JSON）”最后覆盖写入，用于补充上游额外要求的头。
+- 导入旧版配置时，已移除的历史客户端档位自动迁移为 `auto`。
 
 实现位于 `src/fingerprint.js`（档位表与头部合并）、`src/transport.js`（HTTP/2/1.1 客户端与 TLS 参数）。`authorization` / `x-api-key` 始终替换为渠道凭据，不会透传客户端凭据；`accept` 不会被客户端的 `*/*` 覆盖，避免破坏 SSE。
 
@@ -88,7 +89,7 @@ taskkill /PID <pid> /F
 
 “管理设置 → 客户端版本同步”提供“立即检查并同步”按钮、版本来源与最近查询结果。只有管理员点击按钮时，网关才访问发行源；服务启动不会自动检查。
 
-- 清单为 11 个客户端配置了 npm、GitHub Releases、Visual Studio Marketplace 或 Chrome Stable 发行源。其余 7 个客户端保留原配置，界面标注“来源待核实”。
+- 清单为 Codex CLI、Claude Code、OpenCode 配置 npm 发行源，三种核心客户端共享同一套版本校验和热加载流程。
 - 忽略预发布版本，阻止降级，单个来源查询失败时保留该客户端旧版本。同一进程内重复点击会合并为一次检查。
 - 发现版本变化后，先在隔离 Node 子进程运行指纹回归；通过后原子保存并热加载，后续请求立即生效，无需重启网关。
 - 当前版本与最近结果保存在 `${DATABASE_PATH}` 同目录的 `fingerprint-sync.json`；发行源清单为 `src/fingerprint-versions.json`。

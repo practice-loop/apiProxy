@@ -49,8 +49,8 @@ test('unchanged releases do not invoke validation or hot reload', async (t) => {
   const m = createFingerprintSync({ file: folder(t), request: mockReleases(), apply: () => assert.fail('unexpected apply'), validate: () => assert.fail('unexpected test') });
   const result = await m.start();
   assert.equal(result.status, 'unchanged');
-  assert.equal(Object.keys(result.verified).length, 11);
-  assert.equal(m.status().progress, 11);
+  assert.equal(Object.keys(result.verified).length, 3);
+  assert.equal(m.status().progress, 3);
   assert.equal(m.status().running, false);
 });
 test('changed releases validate, persist, and hot reload; state survives process restart', async (t) => {
@@ -74,12 +74,12 @@ test('candidate validation failure keeps active and saved versions unchanged', a
   assert.equal(JSON.parse(readFileSync(file)).versions.codex, manifest.versions.codex);
 });
 test('partial source failure preserves that version while healthy sources can update', async (t) => {
-  const m = createFingerprintSync({ file: folder(t), request: mockReleases({ codex: '99.0.0', fail: 'hermes' }), validate: async () => {}, apply: () => {} });
+  const m = createFingerprintSync({ file: folder(t), request: mockReleases({ codex: '99.0.0', fail: 'opencode' }), validate: async () => {}, apply: () => {} });
   const report = await m.start();
   assert.equal(report.status, 'updated');
-  assert.equal(report.errors.hermes, 'source offline');
-  assert.equal(m.status().profiles.find((x) => x.name === 'hermes').version, manifest.versions.hermes);
-  assert.equal(m.status().profiles.filter((x) => !x.automatic).length, 7);
+  assert.equal(report.errors.opencode, 'source offline');
+  assert.equal(m.status().profiles.find((x) => x.name === 'opencode').version, manifest.versions.opencode);
+  assert.equal(m.status().profiles.filter((x) => !x.automatic).length, 0);
 });
 test('concurrent synchronization is deduplicated and downgrades are rejected', async (t) => {
   const m = createFingerprintSync({ file: folder(t), request: mockReleases({ codex: '0.0.1' }), apply: () => {} });
@@ -99,14 +99,14 @@ test('sync is manual-only and service initialization does not start network requ
   assert.equal(typeof m.begin, 'undefined');
   assert.equal(typeof m.setEnabled, 'undefined');
 });
-test('hot reload updates actual Codex and Chrome headers without restarting', () => {
+test('hot reload updates actual Codex and OpenCode headers without restarting', () => {
   const previous = { ...CLIENT_VERSION_TABLE };
   try {
-    applyClientVersions({ codex: '99.1.2', chrome: '170.0.1.2' });
+    applyClientVersions({ codex: '99.1.2', opencode: '2.0.0' });
     const headers = buildUpstreamHeaders({ fingerprint: 'codex', protocol: 'responses', apiKey: 'fixture' }).headers;
     assert.match(headers['user-agent'], /codex_cli_rs\/99\.1\.2/);
     assert.equal(headers.version, '99.1.2');
-    assert.match(PROFILES.chrome.headers['sec-ch-ua'], /v="170"/);
+    assert.match(PROFILES.opencode.headers['user-agent'], /opencode\/2\.0\.0/);
     assert.throws(() => applyClientVersions({ codex: 'bad\r\nheader' }));
     assert.equal(CLIENT_VERSION_TABLE.codex, '99.1.2');
   } finally { applyClientVersions(previous); }
@@ -130,7 +130,7 @@ test('older saved state preserves new profiles and cannot downgrade bundled vers
   writeFileSync(file, JSON.stringify({ versions: { codex: '0.0.1', cline: '99.1.2' } }));
   let active;
   const sync = createFingerprintSync({ file, apply: (versions) => { active = versions; } });
-  assert.deepEqual(active, { ...manifest.versions, cline: '99.1.2' });
+  assert.deepEqual(active, manifest.versions);
   assert.equal(sync.status().profiles.length, Object.keys(manifest.versions).length);
 });
 test('invalid saved state falls back to defaults and recovers after a successful check', async (t) => {
