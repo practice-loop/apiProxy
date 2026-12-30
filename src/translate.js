@@ -219,6 +219,7 @@ export function chatToAnthropicMessage(completion, model) {
   const refusal = typeof message.refusal === 'string' ? message.refusal : '';
   if (refusal) content.push({ type: 'text', text: refusal });
   for (const call of message.tool_calls ?? []) {
+    let input;
     try { input = JSON.parse(call.function?.arguments ?? '{}'); } catch { input = { raw: call.function?.arguments ?? '' }; }
     content.push({ type: 'tool_use', id: call.id, name: call.function?.name ?? 'tool', input });
   }

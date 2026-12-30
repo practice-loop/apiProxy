@@ -12,6 +12,42 @@ test('codex profile sends Rust CLI identity headers', () => {
   assert.equal(headers['x-api-key'], undefined);
 });
 
+test('codex profile uses the Rust CLI UA shape and preserves request context', () => {
+  const { headers, h2 } = buildUpstreamHeaders({
+    fingerprint: 'codex',
+    protocol: 'responses',
+    apiKey: 'k',
+    inbound: {
+      'user-agent': 'codex_cli_rs/0.177.4 (Windows 10.0.26100; x86_64) unknown',
+      originator: 'codex_cli_rs',
+      version: '0.177.4',
+      'chatgpt-account-id': 'acct_123',
+      conversation_id: 'conv_123',
+      'x-client-request-id': 'req_123',
+      'x-codex-window-id': 'window_123',
+      'x-codex-turn-metadata': '{"session_id":"session_123"}',
+      authorization: 'Bearer client-secret'
+    }
+  });
+  assert.equal(headers['user-agent'], 'codex_cli_rs/0.177.4 (Windows 10.0.26100; x86_64) unknown');
+  assert.doesNotMatch(headers['user-agent'], /codex-cli\//);
+  assert.equal(headers.originator, 'codex_cli_rs');
+  assert.equal(headers.version, '0.177.4');
+  assert.equal(headers['chatgpt-account-id'], 'acct_123');
+  assert.equal(headers.conversation_id, 'conv_123');
+  assert.equal(headers['x-client-request-id'], 'req_123');
+  assert.equal(headers['x-codex-window-id'], 'window_123');
+  assert.equal(headers['x-codex-turn-metadata'], '{"session_id":"session_123"}');
+  assert.equal(headers.authorization, 'Bearer k');
+  assert.equal(h2.headerTableSize, 4096);
+  assert.equal(h2.initialWindowSize, 65535);
+  assert.equal(h2.maxFrameSize, 16384);
+  const tuiUserAgent = 'codex-tui/0.177.4 (Windows 10.0.26100; x86_64) unknown (codex-tui; 0.177.4)';
+  const tui = buildUpstreamHeaders({ fingerprint: 'codex', protocol: 'responses', apiKey: 'k', inbound: { 'user-agent': tuiUserAgent } });
+  assert.equal(tui.headers['user-agent'], tuiUserAgent);
+  assert.equal(tui.headers.originator, 'codex-tui');
+});
+
 test('claude-code profile sends Anthropic CLI headers and x-api-key auth', () => {
   const { headers } = buildUpstreamHeaders({ fingerprint: 'claude-code', protocol: 'anthropic', apiKey: 'sk-ant' });
   assert.match(headers['user-agent'], /^claude-cli\//);
@@ -69,7 +105,7 @@ test('extra headers override profile values but cannot rewrite transport headers
 test('every advertised profile builds a usable header set', () => {
   for (const name of PROFILE_NAMES) {
     const { headers } = buildUpstreamHeaders({ fingerprint: name, protocol: 'responses', apiKey: 'k' });
-    if (name === 'node') assert.equal(headers['user-agent'], undefined);
+    if (name === 'node' || name === 'passthrough') assert.equal(headers['user-agent'], undefined);
     else assert.equal(typeof headers['user-agent'], 'string', name);
     assert.equal(headers.authorization, 'Bearer k', name);
     assert.ok(PROFILES[name].label, name);
@@ -86,6 +122,17 @@ test('node profile leaves User-Agent unset unless an explicit channel header is 
   assert.equal(buildUpstreamHeaders({ ...options, extraHeaders: { 'User-Agent': 'local-relay/1.0' } }).headers['user-agent'], 'local-relay/1.0');
 });
 
+test('passthrough profile preserves a missing client User-Agent', () => {
+  const { headers, profileName } = buildUpstreamHeaders({
+    fingerprint: 'passthrough',
+    protocol: 'responses',
+    apiKey: 'k',
+    inbound: { accept: 'application/json' }
+  });
+  assert.equal(profileName, 'passthrough');
+  assert.equal(headers['user-agent'], undefined);
+  assert.equal(headers.originator, undefined);
+});
 test('unknown fingerprint falls back to auto', () => {
   const { profileName } = buildUpstreamHeaders({ fingerprint: 'no-such-client', protocol: 'responses', apiKey: 'k' });
   assert.equal(profileName, 'auto');

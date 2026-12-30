@@ -1,12 +1,20 @@
 import { readFileSync } from 'node:fs';
+import * as os from 'node:os';
 
+const CODEX_CONTEXT_HEADERS = [
+  'chatgpt-account-id', 'conversation_id', 'conversation-id', 'session_id', 'session-id', 'thread_id', 'thread-id',
+  'x-client-request-id', 'x-codex-window-id', 'x-codex-turn-metadata',
+  'x-codex-beta-features', 'x-openai-internal-codex-responses-lite',
+  'x-openai-internal-codex-residency'
+];
 const PASSTHROUGH_HEADERS = [
   'user-agent', 'accept', 'accept-language',
   'originator', 'version', 'session_id', 'x-client-name', 'x-client-version',
   'x-stainless-lang', 'x-stainless-package-version', 'x-stainless-os', 'x-stainless-arch',
   'x-stainless-runtime', 'x-stainless-runtime-version', 'x-stainless-retry-count',
   'anthropic-beta', 'anthropic-version', 'anthropic-dangerous-direct-browser-access', 'x-app',
-  'openai-beta', 'x-title', 'x-opencode-client', 'x-zcode-client', 'x-cursor-client-version', 'x-cursor-client-type'
+  'openai-beta', 'x-title', 'x-opencode-client', 'x-zcode-client', 'x-cursor-client-version', 'x-cursor-client-type',
+  ...CODEX_CONTEXT_HEADERS
 ];
 
 const CHROME_TLS = {
@@ -52,11 +60,40 @@ function clientVersion(name, fallback = CLIENT_VERSIONS[name]) {
   return version || CLIENT_VERSIONS.codex;
 }
 
+function codexOsType() {
+  if (process.platform === 'win32') return 'Windows';
+  if (process.platform === 'darwin') return 'macOS';
+  if (process.platform === 'linux') return 'Linux';
+  return process.platform;
+}
+
+function codexArchitecture() {
+  if (process.arch === 'x64') return 'x86_64';
+  if (process.arch === 'arm64') return 'aarch64';
+  if (process.arch === 'arm') return 'arm';
+  if (process.arch === 'ia32') return 'x86';
+  return process.arch;
+}
+
+function codexTerminalUserAgent() {
+  const configured = String(process.env.CODEX_FINGERPRINT_TERMINAL ?? '').trim();
+  if (configured && /^[ -~]{1,96}$/.test(configured)) return configured;
+  const program = String(process.env.TERM_PROGRAM ?? '').trim();
+  const version = String(process.env.TERM_PROGRAM_VERSION ?? '').trim();
+  if (program && version && /^[ -~]{1,48}$/.test(program) && /^[ -~]{1,40}$/.test(version)) return `${program}/${version}`;
+  if (program && /^[ -~]{1,96}$/.test(program)) return program;
+  return 'unknown';
+}
+
+function codexUserAgent() {
+  return `codex_cli_rs/${clientVersion('codex')} (${codexOsType()} ${os.release()}; ${codexArchitecture()}) ${codexTerminalUserAgent()}`;
+}
 function chromeMajor() {
   return String(clientVersion('chrome')).split('.')[0] || '160';
 }
 
 const CHROME_H2 = { headerTableSize: 65536, enablePush: false, initialWindowSize: 6291456, maxHeaderListSize: 262144, maxConcurrentStreams: 1000 };
+const CODEX_H2 = { headerTableSize: 4096, enablePush: false, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 };
 const browserHeaders = () => ({
   'accept-language': 'en-US,en;q=0.9',
   'sec-ch-ua': `"Chromium";v="${chromeMajor()}", "Not_A Brand";v="24", "Google Chrome";v="${chromeMajor()}"`,
@@ -65,16 +102,17 @@ const browserHeaders = () => ({
 });
 
 function createProfiles() { return {
-  auto: { label: '自动（透传客户端 UA，缺失时用 Codex）', passthrough: true, fallback: 'codex', tls: RUSTLS_TLS, h2: CHROME_H2 },
+  auto: { label: '自动（透传客户端 UA，缺失时用 Codex）', passthrough: true, fallback: 'codex', tls: RUSTLS_TLS, h2: CODEX_H2 },
   passthrough: { label: '原样透传客户端请求头', passthrough: true, tls: RUSTLS_TLS, h2: CHROME_H2 },
   codex: {
     label: 'Codex CLI',
     headers: {
-      'user-agent': `codex_cli_rs/${clientVersion('codex')} (Windows 11; x86_64) codex-cli/${clientVersion('codex')}`,
+      'user-agent': codexUserAgent(),
       originator: 'codex_cli_rs', version: clientVersion('codex'),
       accept: 'text/event-stream', 'openai-beta': 'responses=experimental'
     },
-    tls: RUSTLS_TLS, h2: CHROME_H2
+    contextHeaders: CODEX_CONTEXT_HEADERS,
+    tls: RUSTLS_TLS, h2: CODEX_H2
   },
   'claude-code': {
     label: 'Claude Code',
@@ -144,16 +182,31 @@ export function resolveProfile(name) {
   return { name: PROFILES[key] ? key : 'auto', profile: PROFILES[key] ?? PROFILES.auto };
 }
 
-function pickInboundHeaders(inbound) {
+function pickInboundHeaders(inbound, names = PASSTHROUGH_HEADERS) {
   const picked = {};
   if (!inbound) return picked;
-  for (const name of PASSTHROUGH_HEADERS) {
+  for (const name of names) {
     const value = inbound[name];
     if (typeof value === 'string' && value) picked[name] = value;
   }
   return picked;
 }
 
+function pickCodexClientIdentity(inbound) {
+  const picked = {};
+  if (!inbound) return picked;
+  const userAgent = inbound['user-agent'];
+  if (typeof userAgent === 'string' && /^(?:codex_cli_rs|codex-tui|codex_vscode)\/\d+\.\d+\.\d+\s/.test(userAgent)) picked['user-agent'] = userAgent;
+  const originator = inbound.originator;
+  if (typeof originator === 'string' && /^(?:codex_cli_rs|codex-tui|codex_vscode|Codex )/.test(originator)) picked.originator = originator;
+  if (!picked.originator && typeof userAgent === 'string') {
+    const uaOriginator = /^(codex-tui|codex_vscode)\//.exec(userAgent)?.[1];
+    if (uaOriginator) picked.originator = uaOriginator;
+  }
+  const version = inbound.version;
+  if (typeof version === 'string' && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) picked.version = version;
+  return picked;
+}
 export function upstreamTransport(fingerprint) {
   const { profile } = resolveProfile(fingerprint);
   return { tls: profile.tls, h2: profile.h2 };
@@ -175,6 +228,8 @@ export function buildUpstreamHeaders({ fingerprint, protocol, apiKey, inbound, a
     if (!identity['user-agent'] && profile.fallback) identity = { ...PROFILES[profile.fallback].headers };
   } else if (profile.headers) {
     identity = { ...profile.headers };
+    if (profile.contextHeaders) Object.assign(identity, pickInboundHeaders(inbound, profile.contextHeaders));
+    if (name === 'codex') Object.assign(identity, pickCodexClientIdentity(inbound));
   }
 
   delete identity.accept;
@@ -182,7 +237,7 @@ export function buildUpstreamHeaders({ fingerprint, protocol, apiKey, inbound, a
   const merged = { ...base, ...identity };
   if (accept && (!merged.accept || !/text\/event-stream|json/i.test(String(merged.accept)))) merged.accept = accept;
   if (wireProtocol === 'anthropic') merged['anthropic-version'] = merged['anthropic-version'] || '2023-06-01';
-  if (name !== 'node' && !merged['user-agent']) merged['user-agent'] = PROFILES.codex.headers['user-agent'];
+  if (profile.fallback && !merged['user-agent']) merged['user-agent'] = PROFILES[profile.fallback].headers['user-agent'];
   if (extraHeaders && typeof extraHeaders === 'object') {
     for (const [rawName, rawValue] of Object.entries(extraHeaders)) {
       const headerName = String(rawName).trim().toLowerCase();

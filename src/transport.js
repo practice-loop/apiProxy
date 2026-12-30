@@ -261,8 +261,8 @@ async function http2Request(url, options) {
   const requestHeaders = {
     ':method': method,
     ':path': `${url.pathname}${url.search}`,
-    ':authority': url.host,
     ':scheme': url.protocol.replace(':', ''),
+    ':authority': url.host,
     ...headers
   };
   let req;
